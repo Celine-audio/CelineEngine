@@ -422,6 +422,11 @@ class Circuit
         under DK. See the DK notes above. */
     int getPortCount() const noexcept { return portCount; }
 
+    /** How many scalars the per-sample right-hand side is a sum over -- the input,
+        every capacitor and inductor, every source -- when it is solved as a sum of
+        precomputed columns; 0 for a circuit whose solver builds it (full Newton). */
+    int getLinearTermCount() const noexcept { return linearTermCount; }
+
     //==========================================================================
     // Solver strategy
     //==========================================================================
@@ -766,6 +771,56 @@ class Circuit
         O(n^2) per port, done once whenever the linear system changes. */
     void precomputeDkSystem();
 
+    //==========================================================================
+    // The per-sample right-hand side, as a weighted sum of precomputed columns
+    //==========================================================================
+
+    /** The right-hand side of a sample is affine in a handful of scalars: vIn
+        times the input coupling, each capacitor's and inductor's companion source
+        times its +/-1 stamp, each supply's voltage on its branch row. So A^-1 b is
+        the same weighted sum of the solved stamps, and each stamp is solved once,
+        whenever the linear system changes, beside the factorisation. A sample is
+        then one dense product (solveLinearTerms()) rather than building b and two
+        triangular substitutions.
+
+        The terms are laid out by kind, always in this order: the input, every
+        capacitor, every inductor, every voltage source -- buildRightHandSide()'s
+        order. precomputeLinearTermColumns() and buildLinearCoefficients() both
+        walk it, and the full-Newton path still builds b itself, so the two
+        statements of the right-hand side must agree: "The precomputed right-hand
+        side matches the one full Newton builds" in Céline's
+        tests/CelineEngine.cpp holds them together.
+
+        Only the linear and DK paths read the columns (usesLinearTerms()); full
+        Newton has none, so a knob move there does not pay for them. */
+    int linearTermCount = 0;
+
+    /** A^-1 times each term's stamp, one column of n per term, contiguous. */
+    std::vector<double> linearTermColumns;
+
+    /** What each term is worth this sample: vIn, a companion source, a supply. */
+    std::vector<double> linearTermCoefficient;
+
+    /** Whether this circuit's per-sample solve takes its right-hand side as a sum
+        of precomputed columns: the purely linear path and DK. Full Newton builds
+        b itself. Fixed at prepare(), where the strategy is chosen. */
+    bool usesLinearTerms() const noexcept { return portCount == 0 || activeStrategy == SolverStrategy::DiscreteK; }
+
+    /** Sizes the terms, or empties them when usesLinearTerms() is false. Called
+        from prepare(), once the netlist and the strategy are final. */
+    void buildLinearTerms();
+
+    /** Solves every term's stamp through the factorised system. Called whenever
+        the system changes. */
+    void precomputeLinearTermColumns();
+
+    /** Fills the per-sample coefficients, in the terms' order. */
+    void buildLinearCoefficients(double vIn) noexcept;
+
+    /** `out` = A^-1 b, as the columns weighted by this sample's coefficients.
+        Nothing iterates. */
+    void solveLinearTerms(double* out) noexcept;
+
     /** The per-sample path: one linear solve for vOpen, Newton on the m ports,
         then recover the node voltages. Returns false if Newton gave up, having
         written nothing and put the ports back where the sample began. */
@@ -775,6 +830,18 @@ class Circuit
         whatever portVoltage holds. Adds the iterations it used to
         `iterations`; returns whether it converged within `maxIterations`. */
     bool newtonOnPorts(int maxIterations, int& iterations) noexcept;
+
+    /** F(v) = v - vOpen + K i(v) into portResidual, at the current port voltages
+        and currents. */
+    void computePortResidual() noexcept;
+
+    /** Replaces portResidual with Newton's step, J step = residual: reduced when
+        few enough rows matter, the full m x m otherwise. False when the system is
+        singular. */
+    bool solveNewtonStep() noexcept;
+
+    /** The full step: builds J = I + K di/dv and solves it. False when singular. */
+    bool solveFullNewtonStep() noexcept;
 
     /** One Newton step through the current rows that matter, by Woodbury: the
         step replaces portResidual. 1 when it was taken, 0 when so many rows

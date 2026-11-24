@@ -446,13 +446,19 @@ namespace CircuitComponents
             return;
         }
 
-        const double a = 1.0 / model.mu + vGrid / vScreen;
+        // Reciprocals taken once and multiplied in rather than divided per
+        // use, as in Triode.h: the model has ten divisions in it and a divide is
+        // a dozen cycles that cannot overlap with itself. Same quotients, to
+        // within one rounding.
+        const double invScreen = 1.0 / vScreen;
+        const double invKp = 1.0 / model.kp;
+        const double a = 1.0 / model.mu + vGrid * invScreen;
 
         double s = 0.0;
         double slope = 0.0;
         softplusWithSlope(model.kp * a, s, slope);
 
-        const double e1 = (vScreen / model.kp) * s;
+        const double e1 = vScreen * invKp * s;
 
         if (e1 <= 0.0)
         {
@@ -465,11 +471,13 @@ namespace CircuitComponents
 
         // As in Triode.h: e1^(ex-1) = e1^ex / e1, with e1 strictly positive.
         const double shape = fastOrExactPow(e1, model.ex);
+        const double invKg2 = 1.0 / model.kg2;
+        const double invKg1 = 1.0 / model.kg1;
         const double dShapeDe1 = model.ex * shape / e1;
 
         // dE1 with respect to the two grids.
         const double de1dGrid = slope;
-        const double de1dScreen = s / model.kp - slope * vGrid / vScreen;
+        const double de1dScreen = s * invKp - slope * vGrid * invScreen;
 
         // The plate's arctangent knee: nearly flat once well past KVB, which is
         // what makes the plate curves of a pentode look the way they do.
@@ -494,10 +502,11 @@ namespace CircuitComponents
         // Vpk = 0, where the plate current is zero anyway. Screen current is
         // untouched: it does not depend on the plate, which is the whole point
         // of a screen grid.
-        const double kneeRatio = vPlate / model.kvb;
+        const double invKvb = 1.0 / model.kvb;
+        const double kneeRatio = vPlate * invKvb;
         const double arctangent = kneeRatio > 0.0 ? std::atan(kneeRatio) : 0.0;
         const double dArctangent = kneeRatio > 0.0
-                                     ? (1.0 / model.kvb) / (1.0 + kneeRatio * kneeRatio)
+                                     ? invKvb / (1.0 + kneeRatio * kneeRatio)
                                      : 0.0;
 
         // The plate slope, on the same side of zero as the knee: below the
@@ -510,20 +519,20 @@ namespace CircuitComponents
         const double knee = arctangent * plateSlope;
         const double dKneeDPlate = dArctangent * plateSlope + arctangent * slopeGain;
 
-        const double screenCurrent = 2.0 * shape / model.kg2;
-        const double plateCurrent = 2.0 * shape * knee / model.kg1;
+        const double screenCurrent = 2.0 * shape * invKg2;
+        const double plateCurrent = 2.0 * shape * knee * invKg1;
 
         out.current[1] = screenCurrent + gmin * vScreen;
         out.current[2] = plateCurrent + gmin * vPlate;
 
         // Screen current row. It genuinely doesn't depend on the plate.
-        out.jacobian[3] = 2.0 * dShapeDe1 * de1dGrid / model.kg2;
-        out.jacobian[4] = 2.0 * dShapeDe1 * de1dScreen / model.kg2 + gmin;
+        out.jacobian[3] = 2.0 * dShapeDe1 * de1dGrid * invKg2;
+        out.jacobian[4] = 2.0 * dShapeDe1 * de1dScreen * invKg2 + gmin;
         out.jacobian[5] = 0.0;
 
         // Plate current row.
-        out.jacobian[6] = 2.0 * dShapeDe1 * de1dGrid * knee / model.kg1;
-        out.jacobian[7] = 2.0 * dShapeDe1 * de1dScreen * knee / model.kg1;
-        out.jacobian[8] = 2.0 * shape * dKneeDPlate / model.kg1 + gmin;
+        out.jacobian[6] = 2.0 * dShapeDe1 * de1dGrid * knee * invKg1;
+        out.jacobian[7] = 2.0 * dShapeDe1 * de1dScreen * knee * invKg1;
+        out.jacobian[8] = 2.0 * shape * dKneeDPlate * invKg1 + gmin;
     }
 } // namespace CircuitComponents

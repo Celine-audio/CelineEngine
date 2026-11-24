@@ -871,6 +871,11 @@ void Circuit::prepare(double sampleRate)
         activeStrategy = portCount < systemSize ? SolverStrategy::DiscreteK : SolverStrategy::FullNewton;
     }
 
+    // The scalars the per-sample right-hand side is affine in, for the paths that
+    // solve it that way. Sized here, filled by rebuildLinearSystem() whenever the
+    // system changes.
+    buildLinearTerms();
+
     linearDirty = true;
     factorisationValid = false;
     nonConvergenceCount = 0;

@@ -12,6 +12,7 @@
 //==============================================================================
 
 #include "Engine.h"
+#include "Profiling.h"
 
 #include <algorithm>
 #include <cmath>
@@ -239,8 +240,9 @@ void Circuit::rebuildLinearSystem()
     double* matrix = linearMatrix.data();
 
     // Ground is 0 V so it contributes nothing at all; the input node changes
-    // every sample, so its coefficient is kept and multiplied by vIn in
-    // buildRightHandSide().
+    // every sample, so its coefficient is kept here and read by whichever states
+    // the right-hand side: buildRightHandSide() for full Newton, or
+    // precomputeLinearTermColumns() for the linear and DK paths.
     auto toInputCoupling = [this](int row, NodeIndex node, double coefficient)
     {
         if (node == inputIndex)
@@ -303,8 +305,16 @@ void Circuit::rebuildLinearSystem()
         // an assertion that has stopped meaning anything.
         factorisationValid = solver.factorise();
 
-        if (factorisationValid && portCount > 0)
-            precomputeDkSystem();
+        if (factorisationValid)
+        {
+            if (portCount > 0)
+                precomputeDkSystem();
+
+            // And the other half of the precomputation: what each term of the
+            // right-hand side solves to, so a sample is one dense product.
+            if (usesLinearTerms())
+                precomputeLinearTermColumns();
+        }
     }
 
     linearDirty = false;
@@ -479,6 +489,8 @@ void Circuit::buildPortList()
 
 bool Circuit::limitPortVoltages() noexcept
 {
+    CELINE_ENGINE_PROFILE_SCOPE(Limiters);
+
     bool limited = false;
 
     forEachNonlinearDevice(
@@ -518,6 +530,8 @@ void Circuit::settleLimiters(const std::vector<double>& target) noexcept
 
 void Circuit::linearisePorts() noexcept
 {
+    CELINE_ENGINE_PROFILE_SCOPE(Linearise);
+
     // portJacobian is deliberately not zeroed: every device overwrites its own
     // diagonal block and nothing reads outside one, since stampPorts() and the
     // K*di/dv product both walk deviceBlocks.
@@ -678,8 +692,153 @@ void Circuit::precomputeDkSystem()
 // Solving
 //==============================================================================
 
+void Circuit::buildLinearTerms()
+{
+    if (! usesLinearTerms())
+    {
+        linearTermCount = 0;
+        linearTermCoefficient.clear();
+        linearTermColumns.clear();
+        return;
+    }
+
+    linearTermCount = (inputIndex >= 0 ? 1 : 0)
+                    + static_cast<int>(capacitors.size())
+                    + static_cast<int>(inductors.size())
+                    + static_cast<int>(voltageSources.size());
+
+    linearTermCoefficient.assign(static_cast<size_t>(linearTermCount), 0.0);
+    linearTermColumns.assign(static_cast<size_t>(systemSize) * static_cast<size_t>(linearTermCount), 0.0);
+}
+
+void Circuit::precomputeLinearTermColumns()
+{
+    if (linearTermCount == 0 || systemSize == 0 || ! factorisationValid)
+        return;
+
+    const auto n = static_cast<size_t>(systemSize);
+    double* column = linearTermColumns.data();
+
+    // Each term's stamp is written into its own column exactly as
+    // buildRightHandSide() adds it to b, with a coefficient of one, and solved
+    // there in place.
+    auto beginColumn = [&column, n]
+    {
+        std::fill(column, column + n, 0.0);
+        return column;
+    };
+
+    auto finishColumn = [this, &column, n]
+    {
+        solver.solveInPlace(column);
+        column += n;
+    };
+
+    if (inputIndex >= 0)
+    {
+        double* stamp = beginColumn();
+        for (const auto& [row, coefficient] : inputCouplingRows)
+            stamp[row] += coefficient;
+        finishColumn();
+    }
+
+    for (const auto& c : capacitors)
+    {
+        stampCurrentSource(beginColumn(), c.a, c.b, 1.0);
+        finishColumn();
+    }
+
+    for (const auto& l : inductors)
+    {
+        stampCurrentSource(beginColumn(), l.a, l.b, 1.0);
+        finishColumn();
+    }
+
+    for (size_t s = 0; s < voltageSources.size(); ++s)
+    {
+        beginColumn()[static_cast<size_t>(numNodeUnknowns) + s] = 1.0;
+        finishColumn();
+    }
+}
+
+void Circuit::buildLinearCoefficients(double vIn) noexcept
+{
+    CELINE_ENGINE_PROFILE_SCOPE(BuildRhs);
+
+    // buildRightHandSide()'s terms, in its order, without the stamps.
+    double* coefficient = linearTermCoefficient.data();
+
+    if (inputIndex >= 0)
+        *coefficient++ = vIn;
+
+    for (const auto& c : capacitors)
+        *coefficient++ = c.conductance * (c.vCapPrev + c.halfStepResistance * c.iPrev);
+
+    for (const auto& l : inductors)
+        *coefficient++ = -(l.iPrev + l.conductance * l.vPrev);
+
+    for (const auto& source : voltageSources)
+        *coefficient++ = sourceVoltage(source);
+}
+
+void Circuit::solveLinearTerms(double* out) noexcept
+{
+    CELINE_ENGINE_PROFILE_SCOPE(LinearSolve);
+
+    // A column at a time, four columns a pass. Every row still adds its terms
+    // one by one in term order, so the answer is the dot product's to the bit,
+    // but the rows are independent of each other and the inner loop vectorises.
+    // Written as one dot product a row instead, each row was a chain of
+    // dependent multiply-adds as long as the sheet has terms: free on a tone
+    // stack's eight, and on a full amp's seventy or ninety slower than the two
+    // substitutions this replaced (+3-8% a sample on four of the six heavy amp
+    // sheets).
+    const int n = systemSize;
+    const int terms = linearTermCount;
+    const auto stride = static_cast<size_t>(n);
+    const double* columns = linearTermColumns.data();
+    const double* coefficients = linearTermCoefficient.data();
+
+    std::fill(out, out + n, 0.0);
+
+    int t = 0;
+
+    for (; t + 4 <= terms; t += 4)
+    {
+        const double* a = columns + static_cast<size_t>(t) * stride;
+        const double* b = a + stride;
+        const double* c = b + stride;
+        const double* d = c + stride;
+        const double ka = coefficients[t];
+        const double kb = coefficients[t + 1];
+        const double kc = coefficients[t + 2];
+        const double kd = coefficients[t + 3];
+
+        for (int row = 0; row < n; ++row)
+        {
+            double sum = out[row];
+            sum += a[row] * ka;
+            sum += b[row] * kb;
+            sum += c[row] * kc;
+            sum += d[row] * kd;
+            out[row] = sum;
+        }
+    }
+
+    for (; t < terms; ++t)
+    {
+        const double* a = columns + static_cast<size_t>(t) * stride;
+        const double ka = coefficients[t];
+
+        for (int row = 0; row < n; ++row)
+            out[row] += a[row] * ka;
+    }
+}
+
 bool Circuit::writeBackSolution(bool checkConvergence) noexcept
 {
+    CELINE_ENGINE_PROFILE_SCOPE(WriteBack);
+
     bool converged = true;
 
     for (int row = 0; row < numNodeUnknowns; ++row)
@@ -739,20 +898,37 @@ int Circuit::solveReducedNewtonStep() noexcept
     // Newton step on a Jacobian that much from exact: still quadratic, still
     // the same root. Measured on a full VH4 against the full step: within
     // -143 dB of peak, the same iteration count to the sample.
-    const auto m = static_cast<size_t>(portCount);
+    //
+    // Plain ints and hoisted pointers throughout. Everything below is a few
+    // dozen multiplies against a handful of rows, so what this costs is not the
+    // arithmetic -- it is every index, every vector's data() and every size_t
+    // product around it. A Newton step on a three-valve preamp was assembling
+    // and solving a 5 x 5 with more overhead than that.
+    const int m = portCount;
+    const int* const blockStart = portBlockStart.data();
+    const int* const blockSize = portBlockSize.data();
+    const double* const jacobian = portJacobian.data();
+    const double* const impedance = portImpedance.data();
+    const double* const columnMax = portImpedanceColumnMax.data();
+    int* const active = activeRows.data();
     int k = 0;
 
-    for (int r = 0; r < portCount; ++r)
+    for (int r = 0; r < m; ++r)
     {
-        const auto row = static_cast<size_t>(r);
-        const int first = portBlockStart[row];
+        const int first = blockStart[r];
+        const double* const jacobianRow = jacobian + r * m;
         double largest = 0.0;
 
-        for (int c = first; c < first + portBlockSize[row]; ++c)
-            largest = std::max(largest, std::abs(portJacobian[row * m + static_cast<size_t>(c)]));
+        for (int c = first; c < first + blockSize[r]; ++c)
+        {
+            const double magnitude = std::abs(jacobianRow[c]);
 
-        if (largest * portImpedanceColumnMax[row] >= activeRowThreshold)
-            activeRows[static_cast<size_t>(k++)] = r;
+            if (magnitude > largest)
+                largest = magnitude;
+        }
+
+        if (largest * columnMax[r] >= activeRowThreshold)
+            active[k++] = r;
     }
 
     // Past about 85% of the rows, the k x k solve and the products around it
@@ -769,51 +945,151 @@ int Circuit::solveReducedNewtonStep() noexcept
 
     // S = I + D_a K_a and y = D_a r. Row i of D_a has entries only on its own
     // device's two or three ports.
-    const auto kk = static_cast<size_t>(k);
-    double* system = activeSystem.data();
+    double* const system = activeSystem.data();
+    double* const rhsActive = activeRhs.data();
+    const double* const residual = portResidual.data();
 
-    for (size_t i = 0; i < kk; ++i)
+    for (int i = 0; i < k; ++i)
     {
-        const auto row = static_cast<size_t>(activeRows[i]);
-        const int first = portBlockStart[row];
-        double* systemRow = system + i * kk;
+        const int row = active[i];
+        const int first = blockStart[row];
+        const int end = first + blockSize[row];
+        const double* const jacobianRow = jacobian + row * m;
+        double* const systemRow = system + i * k;
         double y = 0.0;
 
-        std::fill(systemRow, systemRow + kk, 0.0);
+        for (int j = 0; j < k; ++j)
+            systemRow[j] = 0.0;
 
-        for (int c = first; c < first + portBlockSize[row]; ++c)
+        for (int c = first; c < end; ++c)
         {
-            const double slope = portJacobian[row * m + static_cast<size_t>(c)];
+            const double slope = jacobianRow[c];
+
             if (slope == 0.0)
                 continue;
 
-            y += slope * portResidual[static_cast<size_t>(c)];
+            y += slope * residual[c];
 
-            const double* impedanceRow = portImpedance.data() + static_cast<size_t>(c) * m;
-            for (size_t j = 0; j < kk; ++j)
-                systemRow[j] += slope * impedanceRow[static_cast<size_t>(activeRows[j])];
+            // K's row for this port, restricted to the retained rows. Two to
+            // four of them, so this is a short loop over a gathered row rather
+            // than a dense product.
+            const double* const impedanceRow = impedance + c * m;
+
+            for (int j = 0; j < k; ++j)
+                systemRow[j] += slope * impedanceRow[active[j]];
         }
 
         systemRow[i] += 1.0;
-        activeRhs[i] = y;
+        rhsActive[i] = y;
     }
 
-    if (! CelineEngine::DenseSolver::eliminateAndSolve(system, activeRhs.data(), k))
-        return -1;
+    {
+        CELINE_ENGINE_PROFILE_SCOPE(StepEliminate);
+
+        if (! CelineEngine::DenseSolver::eliminateAndSolve(system, rhsActive, k))
+            return -1;
+    }
 
     // step = r - K_a z, a column of K at a time.
-    for (size_t j = 0; j < kk; ++j)
+    const double* const impedanceByColumn = portImpedanceByColumn.data();
+    double* const step = portResidual.data();
+
+    for (int j = 0; j < k; ++j)
     {
-        const double z = activeRhs[j];
+        const double z = rhsActive[j];
+
         if (z == 0.0)
             continue;
 
-        const double* column = portImpedanceByColumn.data() + static_cast<size_t>(activeRows[j]) * m;
-        for (size_t p = 0; p < m; ++p)
-            portResidual[p] -= column[p] * z;
+        const double* const column = impedanceByColumn + active[j] * m;
+
+        for (int p = 0; p < m; ++p)
+            step[p] -= column[p] * z;
     }
 
     return 1;
+}
+
+void Circuit::computePortResidual() noexcept
+{
+    CELINE_ENGINE_PROFILE_SCOPE(Residual);
+
+    // F(v) = v - vOpen + K i(v),  J = I + K di/dv
+    //
+    // K i a column at a time: each port's current is spread over every
+    // residual at once, rather than each residual summing all the currents
+    // in turn -- the same sums in the same order, so the same answer to the
+    // bit, but without every multiply-add waiting on the one before it.
+    for (int p = 0; p < portCount; ++p)
+        portResidual[static_cast<size_t>(p)] = portOpenVoltage[static_cast<size_t>(p)] - portVoltage[static_cast<size_t>(p)];
+
+    for (int q = 0; q < portCount; ++q)
+    {
+        const double current = portCurrent[static_cast<size_t>(q)];
+        if (current == 0.0)
+            continue;
+
+        const double* column = portImpedanceByColumn.data() + static_cast<size_t>(q * portCount);
+        for (int p = 0; p < portCount; ++p)
+            portResidual[static_cast<size_t>(p)] -= column[p] * current;
+    }
+}
+
+bool Circuit::solveNewtonStep() noexcept
+{
+    CELINE_ENGINE_PROFILE_SCOPE(StepSolve);
+
+    // Solve J step = residual: through the current rows that matter when few
+    // enough do, otherwise through the whole of J. Either way it is Newton's
+    // step to the same root.
+    const int reduced = reduceNewtonStep ? solveReducedNewtonStep() : 0;
+
+    if (reduced != 0)
+        return reduced > 0;
+
+    return solveFullNewtonStep();
+}
+
+bool Circuit::solveFullNewtonStep() noexcept
+{
+    CELINE_ENGINE_PROFILE_SCOPE(FullStep);
+
+    // J = I + K * di/dv, a column at a time. di/dv is block diagonal, so
+    // column q only draws on K's columns for the ports inside q's own
+    // device -- two or three of them -- and each is a run down every row
+    // at once. Summed in the same order the row-at-a-time form used, so
+    // the same answer to the bit.
+    double* jacobian = portSolver.data();
+    double* column = portJacobianColumn.data();
+    const auto m = static_cast<size_t>(portCount);
+
+    for (const auto& [firstPort, blockSize] : deviceBlocks)
+    {
+        for (int q = firstPort; q < firstPort + blockSize; ++q)
+        {
+            std::fill(column, column + m, 0.0);
+
+            for (int r = firstPort; r < firstPort + blockSize; ++r)
+            {
+                const double slope = portJacobian[static_cast<size_t>(r) * m + static_cast<size_t>(q)];
+                if (slope == 0.0)
+                    continue;
+
+                const double* impedance = portImpedanceByColumn.data() + static_cast<size_t>(r) * m;
+                for (size_t p = 0; p < m; ++p)
+                    column[p] += impedance[p] * slope;
+            }
+
+            for (size_t p = 0; p < m; ++p)
+                jacobian[p * m + static_cast<size_t>(q)] = column[p];
+
+            jacobian[static_cast<size_t>(q) * m + static_cast<size_t>(q)] += 1.0;
+        }
+    }
+
+    // Built for this one solve and rebuilt next iteration, so factorised
+    // and solved in one pass.
+    return portSolver.factoriseAndSolve(portResidual.data());
 }
 
 bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
@@ -833,26 +1109,7 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
 
         const bool limited = limitPortVoltages();
         linearisePorts();
-
-        // F(v) = v - vOpen + K i(v),  J = I + K di/dv
-        //
-        // K i a column at a time: each port's current is spread over every
-        // residual at once, rather than each residual summing all the currents
-        // in turn -- the same sums in the same order, so the same answer to the
-        // bit, but without every multiply-add waiting on the one before it.
-        for (int p = 0; p < portCount; ++p)
-            portResidual[static_cast<size_t>(p)] = portOpenVoltage[static_cast<size_t>(p)] - portVoltage[static_cast<size_t>(p)];
-
-        for (int q = 0; q < portCount; ++q)
-        {
-            const double current = portCurrent[static_cast<size_t>(q)];
-            if (current == 0.0)
-                continue;
-
-            const double* column = portImpedanceByColumn.data() + static_cast<size_t>(q * portCount);
-            for (int p = 0; p < portCount; ++p)
-                portResidual[static_cast<size_t>(p)] -= column[p] * current;
-        }
+        computePortResidual();
 
         // Converged when the last step was small *and* the circuit's equations
         // hold here. A small step alone is not enough: the step is the residual
@@ -888,59 +1145,10 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
             }
         }
 
-        // Solve J step = residual: through the current rows that matter when
-        // few enough do, otherwise through the whole of J. Either way it is
-        // Newton's step to the same root.
-        const int reduced = reduceNewtonStep ? solveReducedNewtonStep() : 0;
-
-        if (reduced < 0)
+        if (! solveNewtonStep())
         {
             iterations += iteration;
             return false;
-        }
-
-        if (reduced == 0)
-        {
-            // J = I + K * di/dv, a column at a time. di/dv is block diagonal, so
-            // column q only draws on K's columns for the ports inside q's own
-            // device -- two or three of them -- and each is a run down every row
-            // at once. Summed in the same order the row-at-a-time form used, so
-            // the same answer to the bit.
-            double* jacobian = portSolver.data();
-            double* column = portJacobianColumn.data();
-            const auto m = static_cast<size_t>(portCount);
-
-            for (const auto& [firstPort, blockSize] : deviceBlocks)
-            {
-                for (int q = firstPort; q < firstPort + blockSize; ++q)
-                {
-                    std::fill(column, column + m, 0.0);
-
-                    for (int r = firstPort; r < firstPort + blockSize; ++r)
-                    {
-                        const double slope = portJacobian[static_cast<size_t>(r) * m + static_cast<size_t>(q)];
-                        if (slope == 0.0)
-                            continue;
-
-                        const double* impedance = portImpedanceByColumn.data() + static_cast<size_t>(r) * m;
-                        for (size_t p = 0; p < m; ++p)
-                            column[p] += impedance[p] * slope;
-                    }
-
-                    for (size_t p = 0; p < m; ++p)
-                        jacobian[p * m + static_cast<size_t>(q)] = column[p];
-
-                    jacobian[static_cast<size_t>(q) * m + static_cast<size_t>(q)] += 1.0;
-                }
-            }
-
-            // Built for this one solve and rebuilt next iteration, so factorised
-            // and solved in one pass.
-            if (! portSolver.factoriseAndSolve(portResidual.data()))
-            {
-                iterations += iteration;
-                return false;
-            }
         }
 
         stepWasSmall = true;
@@ -965,8 +1173,9 @@ bool Circuit::solveWithDk(double vIn) noexcept
     const auto n = static_cast<size_t>(systemSize);
 
     // Step one: solve the circuit as if the nonlinear devices weren't there.
-    std::copy(rhs.begin(), rhs.end(), linearSolution.begin());
-    solver.solveInPlace(linearSolution.data());
+    // One dense product of the precomputed columns with this sample's
+    // coefficients -- the same solve, taken through the terms it is a sum of.
+    solveLinearTerms(linearSolution.data());
 
     for (int p = 0; p < portCount; ++p)
     {
@@ -1250,6 +1459,8 @@ void Circuit::solveOperatingPoint() noexcept
 
 void Circuit::buildRightHandSide(double vIn) noexcept
 {
+    CELINE_ENGINE_PROFILE_SCOPE(BuildRhs);
+
     // Nothing in the cached system contributes a constant term: a source's
     // voltage is added below so it can vary, and the only other known node is
     // ground at 0 V. So the vector starts empty rather than from a stored one,
@@ -1288,6 +1499,8 @@ void Circuit::advanceSources() noexcept
 
 void Circuit::updateReactiveState() noexcept
 {
+    CELINE_ENGINE_PROFILE_SCOPE(Reactive);
+
     advanceSources();
 
     for (auto& c : capacitors)
@@ -1320,6 +1533,8 @@ void Circuit::updateReactiveState() noexcept
 
 float Circuit::process(float vIn)
 {
+    CELINE_ENGINE_PROFILE_SCOPE(ProcessTotal);
+
     jassert(inputIndex >= 0 && outputIndex >= 0);    // call setInputNode()/setOutputNode() first
     jassert(rowOfNode.size() == nodeIndices.size()); // netlist grew since prepare() -- call prepare() again
 
@@ -1337,17 +1552,24 @@ float Circuit::process(float vIn)
         return 0.0f;
 
     nodeVoltage[static_cast<size_t>(inputIndex)] = vIn;
-    buildRightHandSide(vIn);
+
+    // Full Newton needs the right-hand side itself; the other two paths need
+    // only what each of its terms is worth this sample (see LinearTerms).
+    if (usesLinearTerms())
+        buildLinearCoefficients(vIn);
+    else
+        buildRightHandSide(vIn);
+
     bool held = false;
 
     if (portCount == 0)
     {
         // Purely linear: the factorisation is still good, so this is just the
-        // two triangular substitutions. Nothing iterates, so there is no
+        // product of the precomputed term columns with this sample's
+        // coefficients (solveLinearTerms()). Nothing iterates, so there is no
         // convergence to test -- asking for it would cost a per-node abs, max
         // and compare on every sample for an answer that is discarded.
-        std::copy(rhs.begin(), rhs.end(), work.begin());
-        solver.solveInPlace(work.data());
+        solveLinearTerms(work.data());
         writeBackSolution(false);
         lastIterationCount = 1;
     }

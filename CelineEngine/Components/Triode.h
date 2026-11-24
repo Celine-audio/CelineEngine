@@ -444,14 +444,23 @@ namespace CircuitComponents
         // Koren's plate current. The chain runs
         //     root -> a -> e1 -> plate current
         // and each derivative below is one link of it.
+        //
+        // The reciprocals are taken once and multiplied in, rather than divided
+        // per use. Each of these used to be its own division -- 1/mu, Vg/root,
+        // s/kp, /kg1, /(e1*kg1), /root and /(root^3), eight in all -- and a
+        // divide is a dozen cycles that cannot overlap with itself. Seven
+        // divisions become four, and the model is unchanged: the same quotient,
+        // to the last bit or within one rounding of it.
         const double root = std::sqrt(model.kvb + vPlate * vPlate);
-        const double a = 1.0 / model.mu + vGrid / root;
+        const double invRoot = 1.0 / root;
+        const double a = 1.0 / model.mu + vGrid * invRoot;
 
         double s = 0.0;
         double slope = 0.0;
         softplusWithSlope(model.kp * a, s, slope);
 
-        const double e1 = (vPlate / model.kp) * s;
+        const double invKp = 1.0 / model.kp;
+        const double e1 = vPlate * invKp * s;
 
         // Below cutoff the fitted curve goes negative, where a fractional power
         // isn't defined. The valve is simply off there.
@@ -466,14 +475,15 @@ namespace CircuitComponents
         // e1^(ex-1) is just e1^ex / e1, and e1 is strictly positive here, so the
         // derivative comes free off the same pow(). Worth the line: pow with a
         // fractional exponent is the second most expensive call in the model.
+        const double invKg1 = 1.0 / model.kg1;
         const double powered = fastOrExactPow(e1, model.ex);
-        const double current = 2.0 * powered / model.kg1;
-        const double dCurrentDe1 = 2.0 * model.ex * powered / (e1 * model.kg1);
+        const double current = 2.0 * powered * invKg1;
+        const double dCurrentDe1 = 2.0 * model.ex * powered * (invKg1 / e1);
 
         // dE1/dVgk and dE1/dVpk. The second picks up two terms: the plate scales
         // E1 directly, and it also moves the operating point through `root`.
-        const double de1dGrid = vPlate * slope / root;
-        const double de1dPlate = s / model.kp - vPlate * vPlate * vGrid * slope / (root * root * root);
+        const double de1dGrid = vPlate * slope * invRoot;
+        const double de1dPlate = s * invKp - vPlate * vPlate * vGrid * slope * (invRoot * invRoot * invRoot);
 
         // The plate gets what the grid did not intercept.
         //

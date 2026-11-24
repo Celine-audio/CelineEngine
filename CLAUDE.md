@@ -22,9 +22,12 @@ at `modules/CelineEngine` and compiled inside that plugin's `SharedCode`
   `tests/ComponentModels.cpp` and the benchmarks there. Some of them build drawn sheets,
   which only Céline can do. The datasheets every model is fitted to are in Céline's
   `docs/specs/<kind>/`.
-- A change here changes the sound of every sheet in Céline. Céline's hidden
-  `[.sheets]` bench renders real sheets against a reference and a tight-tolerance
-  render; run it before and after anything in the solver.
+- A change here changes the sound of every sheet in Céline. Run Céline's
+  `[heavysheets]` tests before and after anything in the solver: six real amps,
+  embedded in `tests/HeavyAmpSheets.cpp`, each held to settling every sample and
+  to its output level (the same file's hidden `[.diagnostics]` cases time them).
+  Céline's hidden `[.sheets]` bench renders real sheets against a reference and a
+  tight-tolerance render; run it too where it is set up.
 
 ## Layout
 
@@ -48,12 +51,40 @@ The sources are all in `CelineEngine/`; `LIMITATIONS.md` is at the root.
   Triodes carry two formulations, selected by `TriodeModel::formulation`. **Koren** fits published curves and is what the datasheet-derived models use. **Dempwolf-Zolzer** (DAFx-11) is fitted to *measurements* of three individual 12AX7s, and is the only path with a real grid current — Koren has none, so this project bolts a guessed perveance onto it, and that guess draws 60% too much at Vg = +1 V. D-Z costs about 2% more per sample. Both share the same ports, so neither needs solver support; `linearise()` branches once. What fitting a point still doesn't buy you is in **`LIMITATIONS.md`** under "Valves" — read it before trusting a valve result.
   - `FastMath.h` - approximations of `exp`, `log` and `pow`, and the process-wide switch that turns them on. Accurate to ~3e-10 relative, four orders tighter than the Newton tolerance they feed. Whether they are *faster* is a platform question: measured a wash on Apple Silicon, because Apple's libm is already excellent. `sqrt` is deliberately absent — it is one instruction.
   - `Components.h` - umbrella include
-- `Solver.h/.cpp` - dense LU with partial pivoting, allocation-free once sized. Stores the reciprocal of each pivot so back substitution multiplies rather than divides. **Both substitutions run a column at a time**, from a transposed copy of the factors made at the end of `factorise()`: written a row at a time, as dot products, every multiply-add waited on the one before it, and on a 19-port sheet that made the solve the costliest function in the engine. `factoriseAndSolve()` is for a matrix used once — a Newton Jacobian, in the DK port loop and in full Newton alike — and carries the right-hand side through the elimination instead. Its elimination is `DenseSolver::eliminateAndSolve()`, which the reduced Newton step calls too (it stores the pivot reciprocals on the matrix diagonal, since its size changes per call): one routine, because a test holds the reduced step to the full step to the bit, and `factorise()` shares its pivot choice and singularity threshold. The DK Newton loop builds its residual and Jacobian a column at a time for the same reason. Measured with the hidden `[.sheets]` bench (`tests/SheetBench.cpp`, git-ignored, reads `../_test schematics`): 11–22% off three real sheets, output within −150 dB of before.
+- `Solver.h` - dense LU with partial pivoting, allocation-free once sized. Stores the reciprocal of each pivot so back substitution multiplies rather than divides. **Both substitutions run a column at a time**, from a transposed copy of the factors made at the end of `factorise()`: written a row at a time, as dot products, every multiply-add waited on the one before it, and on a 19-port sheet that made the solve the costliest function in the engine. `factoriseAndSolve()` is for a matrix used once — a Newton Jacobian, in the DK port loop and in full Newton alike — and carries the right-hand side through the elimination instead. Its elimination is `DenseSolver::eliminateAndSolve()`, which the reduced Newton step calls too (it stores the pivot reciprocals on the matrix diagonal, since its size changes per call): one routine, because a test holds the reduced step to the full step to the bit, and `factorise()` shares its pivot choice and singularity threshold. The DK Newton loop builds its residual and Jacobian a column at a time for the same reason. Measured with the hidden `[.sheets]` bench (`tests/SheetBench.cpp`, git-ignored, reads `../_test schematics`): 11–22% off three real sheets, output within −150 dB of before. Header-only, so the Newton systems' elimination inlines and unrolls for n ≤ 8 (one template, `eliminate<N>`, with N = 0 for any size). Since the per-sample right-hand side became a product of precomputed columns, `solveInPlace()` runs only when the system changes.
 - `Engine.h` - `Circuit`, and the class comment explaining the DK method. Read this first.
+
+  **The per-sample right-hand side is solved as a sum of precomputed columns.**
+  `b` is `vIn` times the input coupling, plus each capacitor's and inductor's
+  companion current times its ±1 stamp, plus each supply's voltage on its branch
+  row, so `A⁻¹b` is the same weighted sum of `A⁻¹e_k`. Each `A⁻¹e_k` is computed
+  at the `rebuildLinearSystem()` that factorises the matrix
+  (`precomputeLinearTermColumns()`), and a sample is one dense product,
+  `solveLinearTerms()`, instead of building `b` and two triangular substitutions.
+  Only the linear and DK paths take it (`usesLinearTerms()`); full Newton, the
+  operating point and the DC system build `b` with `buildRightHandSide()`. The
+  terms are laid out in `buildRightHandSide()`'s order (input, capacitors,
+  inductors, sources) and stamped with the same `stampCurrentSource()`, and **the
+  two must stay in step**: a new kind of right-hand-side term goes into
+  `buildRightHandSide()`, `buildLinearTerms()`, `precomputeLinearTermColumns()`
+  and `buildLinearCoefficients()` together. "The precomputed right-hand side
+  matches the one full Newton builds" in Céline's `tests/CelineEngine.cpp` holds
+  them to one answer.
+
+  The product runs a column at a time, four columns a pass, each row adding its
+  terms in term order. A dot product a row was a chain of dependent multiply-adds
+  as long as the sheet has terms: free on a tone stack's eight, but a real amp
+  has about as many terms as nodes, and there it was slower than the
+  substitutions it replaced. The cost moves to the rebuild, one triangular solve
+  per term: a knob move on a full amp rebuilds in about 160 µs instead of 57, on
+  the audio thread, once per block while the knob moves. Measured on Apple
+  Silicon in Release: 9–14% faster on the heavy amp sheets, 25% summed over the
+  prefab circuits, 81% on a tone stack, output within −145 dB of before.
 - `Engine.cpp` - netlist construction, component updates, node naming, prepare()/reset()
 - `EngineSolve.cpp` - stamping, DK precomputation, the Newton loops, per-sample process()
 - `Circuits.h/.cpp` - **the engine's test bench, not how the plugin builds circuits.** The plugin builds from the drawing, through `SchematicBuilder`; nothing in Céline's `source/` calls anything here. What keeps it is Céline's `tests/CelineEngine.cpp` and `benchmarks/`, which need circuits whose behaviour is known independently of this codebase — a one-pole whose corner is arithmetic, a tone stack with a published curve, an op-amp overdrive transcribed from a SPICE netlist. A drawn schematic can't play that role: it would only confirm that the builder and the engine agree with each other. Anything here with no caller is dead and should go.
 - **`LIMITATIONS.md` - what the simulation does not model, ordered by audible impact. Read before trusting a result or blaming a circuit.**
+- `Profiling.h` - per-phase counters on the per-sample path, one `CELINE_ENGINE_PROFILE_SCOPE(Slot);` line at the top of each phase's function, nothing at all unless `CELINE_ENGINE_PROFILE` is defined. Céline's `tests/HeavyAmpSheets.cpp` holds the hidden `[.diagnostics]` cases that print tables: `Engine diagnostics: phase breakdown` (needs the macro), `circuit cost`, `iteration counts` (read it before trying to cut iterations), `oversampling budget` (the share of a 48 kHz output sample each circuit takes at 1–16×, measured at the real rate) and `non-convergence rate`, each over the prefab circuits and the heavy amp sheets.
 
 ### Adding a nonlinear device
 
