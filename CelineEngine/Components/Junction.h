@@ -38,20 +38,23 @@ namespace CircuitComponents
     /**
         Evaluates a p-n junction at voltage `v`, returning its current and its
         small-signal conductance di/dv -- the two numbers Newton needs.
+        Returns the exponential it evaluated, for a caller that needs it again at the same voltage.
 
         @param saturationCurrent  Is, the scale of the exponential
         @param scaleVoltage       N*Vt, how many volts an e-fold of current costs
     */
-    inline void evaluateJunction(double v,
-                                 double saturationCurrent,
-                                 double scaleVoltage,
-                                 double& current,
-                                 double& conductance) noexcept
+    inline double evaluateJunction(double v,
+                                   double saturationCurrent,
+                                   double scaleVoltage,
+                                   double& current,
+                                   double& conductance) noexcept
     {
         const double e = fastOrExactExp(std::min(v / scaleVoltage, maxExponent));
 
         current = saturationCurrent * (e - 1.0) + gmin * v;
         conductance = saturationCurrent * e / scaleVoltage + gmin;
+
+        return e;
     }
 
     /**

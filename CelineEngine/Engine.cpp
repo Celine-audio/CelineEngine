@@ -419,6 +419,7 @@ Circuit::OpAmp Circuit::addOpAmp(const juce::String& name,
         pair.transconductance = model.inputTransconductance();
         pair.tailCurrent = model.tailCurrent();
         pair.degeneration = model.inputDegeneration;
+        CircuitComponents::deriveConstants(pair);
         differentialPairs.push_back(pair);
         amp.inputPair = static_cast<ComponentId>(differentialPairs.size() - 1);
     }
@@ -666,6 +667,7 @@ Circuit::ComponentId Circuit::addPentode(const juce::String& plate,
     p.grid = getOrCreateNode(grid);
     p.cathode = getOrCreateNode(cathode);
     p.model = model;
+    CircuitComponents::deriveConstants(p);
     pentodes.push_back(p);
     const auto id = static_cast<ComponentId>(pentodes.size() - 1);
 
@@ -746,6 +748,10 @@ void Circuit::setDiodeModel(ComponentId id, const DiodeModel& model, int seriesC
                                                               d.breakdownScaleVoltage())
                          : 0.0;
     d.transitScale = d.model.transitTime / dt;
+
+    // A linearisation cached against the old model describes a device that is
+    // no longer there, and nothing about this touches the linear system.
+    invalidatePortLinearisation();
 }
 
 void Circuit::setTransistorModel(ComponentId id, const BjtModel& model)
@@ -768,6 +774,10 @@ void Circuit::setTransistorModel(ComponentId id, const BjtModel& model)
         t.vCritBe = CircuitComponents::criticalVoltage(model.saturationCurrent, model.forwardScaleVoltage());
         t.vCritBc = CircuitComponents::criticalVoltage(model.saturationCurrent, model.reverseScaleVoltage());
     }
+
+    // A linearisation cached against the old model describes a device that is
+    // no longer there, and nothing about this touches the linear system.
+    invalidatePortLinearisation();
 }
 
 //==========================================================================
@@ -957,6 +967,10 @@ void Circuit::clearState() noexcept
         s.current = 0.0;
         s.phase = 0.0;
     }
+
+    // Every device memory above has just been moved, so a linearisation cached
+    // against the old ones describes a state the circuit is no longer in.
+    invalidatePortLinearisation();
 
     for (auto& a : idealOpAmps)
         a.current = 0.0;

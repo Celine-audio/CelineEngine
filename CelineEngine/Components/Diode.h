@@ -508,13 +508,13 @@ namespace CircuitComponents
     };
 
     /** Evaluates the diode at junction voltage `v`, returning its current and
-        its small-signal conductance di/dv. */
-    inline void evaluateDiode(const Diode& diode, double v, double& current, double& conductance) noexcept
+        its small-signal conductance di/dv. Returns the forward exponential evaluateJunction() took. */
+    inline double evaluateDiode(const Diode& diode, double v, double& current, double& conductance) noexcept
     {
-        evaluateJunction(v, diode.model.saturationCurrent, diode.scaleVoltage(), current, conductance);
+        const double forward = evaluateJunction(v, diode.model.saturationCurrent, diode.scaleVoltage(), current, conductance);
 
         if (diode.model.breakdownVoltage <= 0.0)
-            return;
+            return forward;
 
         // Reverse breakdown, mirrored: the same exponential run backwards from
         // -Vz. At exactly -Vz the exponent is zero, so this contributes
@@ -528,6 +528,7 @@ namespace CircuitComponents
 
         current -= diode.model.breakdownCurrent * e;
         conductance += diode.model.breakdownCurrent * e / vte;
+        return forward;
     }
 
     //==========================================================================
@@ -594,7 +595,10 @@ namespace CircuitComponents
 
     inline void linearise(const Diode& diode, const double* v, DeviceLinearisation& out) noexcept
     {
-        evaluateDiode(diode, v[0], out.current[0], out.jacobian[0]);
+        // evaluateDiode()'s forward exponential is the one the stored charge
+        // below needs, at the same voltage, so it is taken from there rather
+        // than computed a second time.
+        const double e = evaluateDiode(diode, v[0], out.current[0], out.jacobian[0]);
 
         if (diode.transitScale <= 0.0)
             return;
@@ -607,7 +611,6 @@ namespace CircuitComponents
         //
         // The derivative is the junction's own conductance scaled up, so the
         // Jacobian keeps its sign and Newton sees an ordinary, stiffer diode.
-        const double e = fastOrExactExp(std::min(v[0] / diode.scaleVoltage(), maxExponent));
         const double current = diode.model.saturationCurrent * (e - 1.0);
 
         out.current[0] += diode.transitScale * (current - diode.chargeCurrentPrevious);

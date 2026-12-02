@@ -203,7 +203,19 @@ namespace CelineEngine
             if the matrix is singular. */
         bool factoriseAndSolve(double* rhs) noexcept
         {
-            return eliminateAndSolve(matrix.data(), rhs, dimension, invDiagonal.data());
+            // 1/U(k,k) goes onto a's own diagonal rather than into invDiagonal.
+            // Nothing here keeps a factorisation, so the diagonal it would
+            // overwrite is dead the moment the back substitution has read it --
+            // and taking the invDiagonal == nullptr path is what lets
+            // eliminateAndSolve() pick eliminate<N>() for the small sizes,
+            // where the loops unroll and the whole elimination stays in
+            // registers. Same arithmetic in the same order either way: the same
+            // answers to the bit where the build rounds as written (Debug), and
+            // to rounding under Release's fast math, which may fold a pivot's
+            // reciprocal differently in the two instantiations. "The Newton
+            // elimination is the same whichever way it keeps its pivots" in
+            // Céline's tests/CelineEngine.cpp holds it to that.
+            return eliminateAndSolve(matrix.data(), rhs, dimension);
         }
 
         /** Solves the n x n row-major system a x = rhs in place by Gaussian

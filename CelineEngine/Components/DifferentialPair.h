@@ -63,9 +63,19 @@ namespace CircuitComponents
         /** The input voltage the last Newton iteration linearised around. */
         double vLast = 0.0;
 
-        /** The differential input at which the stage runs out of current. */
-        double linearRange() const noexcept { return tailCurrent / transconductance; }
+        /** The input voltage at which the stage runs out of current,
+            tailCurrent / transconductance: taken once by deriveConstants(),
+            which Circuit::addOpAmp() calls, rather than divided out on every
+            Newton iteration and every limiting pass. */
+        double linearRange = 0.0;
     };
+
+    /** Takes linearRange from the pair's tail current and transconductance.
+        Call whenever either is set. */
+    inline void deriveConstants(DifferentialPair& d) noexcept
+    {
+        d.linearRange = d.tailCurrent / d.transconductance;
+    }
 
     //==========================================================================
     // Port interface -- see Ports.h.
@@ -86,7 +96,7 @@ namespace CircuitComponents
         // come back across the whole of the flat to its edge, so recovering from
         // a slew is a few iterations rather than a march. Saturated on the same
         // side before and after, the current hardly changes and nothing is held.
-        const double range = d.linearRange();
+        const double range = d.linearRange;
         const double edge = 3.0 * range;
         const double old = d.vLast;
         const double wanted = v[0];
@@ -165,7 +175,7 @@ namespace CircuitComponents
     inline void linearise(const DifferentialPair& d, const double* v, DeviceLinearisation& out) noexcept
     {
         double steered = 0.0, slope = 0.0;
-        steerTail(v[0] / d.linearRange(), d.degeneration, steered, slope);
+        steerTail(v[0] / d.linearRange, d.degeneration, steered, slope);
 
         out.current[0] = gmin * v[0];
         out.current[1] = d.tailCurrent * steered + gmin * v[1];

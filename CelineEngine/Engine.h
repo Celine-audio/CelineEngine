@@ -479,6 +479,17 @@ class Circuit
     */
     void setReducedNewtonStep(bool shouldReduce) noexcept { reduceNewtonStep = shouldReduce; }
 
+    /** Whether a sample's first Newton iteration may reuse the device
+        linearisation the previous sample ended on, when it starts from the
+        same port voltages (see "Linearisation cache" below). It is the
+        evaluation it replaces, to the bit. Always on in the plugin; the switch
+        is here so that a test can hold it to that. */
+    void setLinearisationCache(bool shouldReuse) noexcept
+    {
+        reuseLinearisation = shouldReuse;
+        invalidatePortLinearisation();
+    }
+
     /** The current rows the reduced steps kept, summed over the last processed
         sample; zero when every step took the full one. */
     int getLastActiveRowCount() const noexcept { return lastActiveRowCount; }
@@ -970,6 +981,35 @@ class Circuit
     std::vector<double> portImpedanceByColumn; // K again, column major, for the residual
     std::vector<double> linearSolution;    // z with the nonlinear devices removed
     CelineEngine::DenseSolver portSolver; // the m x m Newton system
+
+    //==========================================================================
+    // Linearisation cache
+    //
+    // A sample's first Newton iteration starts from the port voltages the last
+    // sample converged at, and a sample only converges at a point its limiters
+    // left untouched -- `! limited` is half the exit test -- so the devices were
+    // last linearised at exactly that vector, and the limiters, whose memory
+    // already holds it, have nothing to do there. newtonOnPorts() keeps the
+    // voltages it last linearised at, and when an iteration starts from the
+    // same bits it reuses portCurrent and portJacobian instead of evaluating
+    // every device again.
+    //
+    // Sound only while every device's linearise() is a pure function of its
+    // port voltages and of what invalidatePortLinearisation() is called for:
+    // a device's model (setDiodeModel(), setTransistorModel(), a rebuild), its
+    // limiter memory (any limiter pass, clearState()) and a slow diode's stored
+    // charge (updateReactiveState(), the bias solve). A MOSFET's is not -- it
+    // warm-starts from its last evaluation -- so a circuit with one never
+    // reuses (linearisationIsPure). A reuse replays exactly what evaluating
+    // again would give, so the audio is the same to the bit; "Reusing the last
+    // sample's linearisation changes nothing, to the bit" holds that.
+    //==========================================================================
+    std::vector<double> portLinearisedVoltage; // where portCurrent and portJacobian were evaluated
+    bool portLinearisationValid = false;
+    bool linearisationIsPure = false; // no MOSFETs; fixed at buildPortList()
+    bool reuseLinearisation = true;   // see setLinearisationCache()
+
+    void invalidatePortLinearisation() noexcept { portLinearisationValid = false; }
 
     /** Scratch for the full-matrix Newton. It gets its own solver so that
         stamping devices into a copy of the system never disturbs `solver`, which

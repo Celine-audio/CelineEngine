@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
@@ -318,6 +319,10 @@ void Circuit::rebuildLinearSystem()
     }
 
     linearDirty = false;
+
+    // Every netlist setter comes through here, and any of them may have changed
+    // a device model out from under a cached linearisation.
+    invalidatePortLinearisation();
 }
 
 double Circuit::sourceVoltage(const VoltageSource& source) const noexcept
@@ -470,6 +475,10 @@ void Circuit::buildPortList()
     activeRhs.assign(m, 0.0);
     portImpedanceColumnMax.assign(m, 0.0);
 
+    portLinearisedVoltage.assign(m, 0.0);
+    invalidatePortLinearisation();
+    linearisationIsPure = mosfets.empty();
+
     for (int p = 0; p < portCount; ++p)
     {
         const auto& port = ports[static_cast<size_t>(p)];
@@ -491,12 +500,19 @@ bool Circuit::limitPortVoltages() noexcept
 {
     CELINE_ENGINE_PROFILE_SCOPE(Limiters);
 
+    // The limiter writes every device's memory, so a linearisation cached
+    // against an earlier pass can no longer be trusted to be the one this point
+    // would produce. Only newtonOnPorts() re-marks it valid.
+    invalidatePortLinearisation();
+
     bool limited = false;
 
+    double* const voltage = portVoltage.data();
+
     forEachNonlinearDevice(
-        [&limited, this](auto& device, int firstPort)
+        [&limited, voltage](auto& device, int firstPort)
         {
-            limited |= CircuitComponents::limitPortVoltages(device, portVoltage.data() + firstPort);
+            limited |= CircuitComponents::limitPortVoltages(device, voltage + firstPort);
         });
 
     return limited;
@@ -532,33 +548,42 @@ void Circuit::linearisePorts() noexcept
 {
     CELINE_ENGINE_PROFILE_SCOPE(Linearise);
 
+    invalidatePortLinearisation();
+
     // portJacobian is deliberately not zeroed: every device overwrites its own
     // diagonal block and nothing reads outside one, since stampPorts() and the
     // K*di/dv product both walk deviceBlocks.
     CircuitComponents::DeviceLinearisation linearised{};
 
+    const int m = portCount;
+    double* const current = portCurrent.data();
+    double* const jacobian = portJacobian.data();
+    const double* const voltage = portVoltage.data();
+
     // Each device fills a square block on the diagonal: its ports interact with
     // each other and with nothing else. The block-diagonal structure is what
     // keeps this cheap however many devices there are.
     forEachNonlinearDevice(
-        [&linearised, this](const auto& device, int firstPort)
+        [&linearised, m, current, jacobian, voltage](const auto& device, int firstPort)
         {
             const int n = CircuitComponents::portCount(device);
-            CircuitComponents::linearise(device, portVoltage.data() + firstPort, linearised);
+            CircuitComponents::linearise(device, voltage + firstPort, linearised);
 
             for (int r = 0; r < n; ++r)
             {
-                portCurrent[static_cast<size_t>(firstPort + r)] = linearised.current[r];
+                current[firstPort + r] = linearised.current[r];
+                double* const row = jacobian + static_cast<size_t>(firstPort + r) * static_cast<size_t>(m) + firstPort;
 
                 for (int c = 0; c < n; ++c)
-                    portJacobian[static_cast<size_t>((firstPort + r) * portCount + firstPort + c)] =
-                        linearised.jacobian[r * n + c];
+                    row[c] = linearised.jacobian[r * n + c];
             }
         });
 }
 
 void Circuit::readPortVoltagesFromNodes() noexcept
 {
+    invalidatePortLinearisation();
+
     for (int p = 0; p < portCount; ++p)
     {
         const auto& port = ports[static_cast<size_t>(p)];
@@ -841,41 +866,46 @@ bool Circuit::writeBackSolution(bool checkConvergence) noexcept
 
     bool converged = true;
 
-    for (int row = 0; row < numNodeUnknowns; ++row)
+    const int unknowns = numNodeUnknowns;
+    const int* const rows = nodeOfRow.data();
+    const double* const solved = work.data();
+    double* const node = nodeVoltage.data();
+
+    for (int row = 0; row < unknowns; ++row)
     {
-        const auto node = static_cast<size_t>(nodeOfRow[static_cast<size_t>(row)]);
-        const double solved = work[static_cast<size_t>(row)];
+        const auto n = static_cast<size_t>(rows[row]);
+        const double v = solved[row];
 
         // DK decides convergence on the ports, not the nodes, so it asks for this
         // to be skipped -- it's a per-node abs, max and compare for an answer
         // nobody reads.
         if (checkConvergence)
         {
-            const double previous = nodeVoltage[node];
+            const double previous = node[n];
             const double tolerance = convergenceAbsTolerance
-                                   + convergenceRelTolerance * std::max(std::abs(previous), std::abs(solved));
+                                   + convergenceRelTolerance * std::max(std::abs(previous), std::abs(v));
 
-            if (std::abs(solved - previous) > tolerance)
+            if (std::abs(v - previous) > tolerance)
                 converged = false;
         }
 
-        nodeVoltage[node] = solved;
+        node[n] = v;
     }
 
     // The branch currents follow linearly from the node voltages, so they don't
     // get a say in convergence -- once the voltages settle, these have too.
     for (size_t s = 0; s < voltageSources.size(); ++s)
-        voltageSources[s].current = work[static_cast<size_t>(numNodeUnknowns) + s];
+        voltageSources[s].current = solved[static_cast<size_t>(numNodeUnknowns) + s];
 
     for (size_t a = 0; a < idealOpAmps.size(); ++a)
-        idealOpAmps[a].current = work[static_cast<size_t>(idealOpAmpRowOffset) + a];
+        idealOpAmps[a].current = solved[static_cast<size_t>(idealOpAmpRowOffset) + a];
 
     {
         int windingRow = transformerRowOffset;
 
         for (auto& t : transformers)
             for (int w = 0; w < t.windingCount; ++w)
-                t.windings[w].current = work[static_cast<size_t>(windingRow++)];
+                t.windings[w].current = solved[static_cast<size_t>(windingRow++)];
     }
 
     return converged;
@@ -1020,18 +1050,33 @@ void Circuit::computePortResidual() noexcept
     // residual at once, rather than each residual summing all the currents
     // in turn -- the same sums in the same order, so the same answer to the
     // bit, but without every multiply-add waiting on the one before it.
-    for (int p = 0; p < portCount; ++p)
-        portResidual[static_cast<size_t>(p)] = portOpenVoltage[static_cast<size_t>(p)] - portVoltage[static_cast<size_t>(p)];
+    //
+    // Raw pointers rather than the vectors. Every one of these is a std::vector
+    // member reached through `this`, so an indexed read or write goes through
+    // data() -- and a store through one of them is a store the compiler cannot
+    // prove does not alias another vector's data() pointer, which is stored in
+    // the same object. It therefore reloads each pointer from `this` on every
+    // element. Hoisted, the same arithmetic runs off registers. This is the
+    // single most repeated thing in the file.
+    const int m = portCount;
+    const double* const openVoltage = portOpenVoltage.data();
+    const double* const voltage = portVoltage.data();
+    const double* const current = portCurrent.data();
+    const double* const byColumn = portImpedanceByColumn.data();
+    double* const residual = portResidual.data();
 
-    for (int q = 0; q < portCount; ++q)
+    for (int p = 0; p < m; ++p)
+        residual[p] = openVoltage[p] - voltage[p];
+
+    for (int q = 0; q < m; ++q)
     {
-        const double current = portCurrent[static_cast<size_t>(q)];
-        if (current == 0.0)
+        const double iq = current[q];
+        if (iq == 0.0)
             continue;
 
-        const double* column = portImpedanceByColumn.data() + static_cast<size_t>(q * portCount);
-        for (int p = 0; p < portCount; ++p)
-            portResidual[static_cast<size_t>(p)] -= column[p] * current;
+        const double* column = byColumn + static_cast<size_t>(q) * static_cast<size_t>(m);
+        for (int p = 0; p < m; ++p)
+            residual[p] -= column[p] * iq;
     }
 }
 
@@ -1059,9 +1104,11 @@ bool Circuit::solveFullNewtonStep() noexcept
     // device -- two or three of them -- and each is a run down every row
     // at once. Summed in the same order the row-at-a-time form used, so
     // the same answer to the bit.
-    double* jacobian = portSolver.data();
-    double* column = portJacobianColumn.data();
+    double* const jacobian = portSolver.data();
     const auto m = static_cast<size_t>(portCount);
+    const double* const jacobianByRow = portJacobian.data();
+    const double* const impedanceByColumn = portImpedanceByColumn.data();
+    double* const column = portJacobianColumn.data();
 
     for (const auto& [firstPort, blockSize] : deviceBlocks)
     {
@@ -1071,11 +1118,11 @@ bool Circuit::solveFullNewtonStep() noexcept
 
             for (int r = firstPort; r < firstPort + blockSize; ++r)
             {
-                const double slope = portJacobian[static_cast<size_t>(r) * m + static_cast<size_t>(q)];
+                const double slope = jacobianByRow[static_cast<size_t>(r) * m + static_cast<size_t>(q)];
                 if (slope == 0.0)
                     continue;
 
-                const double* impedance = portImpedanceByColumn.data() + static_cast<size_t>(r) * m;
+                const double* const impedance = impedanceByColumn + static_cast<size_t>(r) * m;
                 for (size_t p = 0; p < m; ++p)
                     column[p] += impedance[p] * slope;
             }
@@ -1103,12 +1150,45 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
     bool converged = false;
     bool stepWasSmall = false;
 
+    // Hoisted once: see the note in computePortResidual() on why every
+    // std::vector member has to be reached through a local pointer to keep the
+    // compiler from reloading its data() out of `this` on every element.
+    const int m = portCount;
+    double* const voltage = portVoltage.data();
+    const double* const residual = portResidual.data();
+
+    // A circuit that can never reuse a linearisation (one with a MOSFET) keeps
+    // no key either, so it runs exactly the loop it ran before there was one.
+    const bool cacheable = reuseLinearisation && linearisationIsPure;
+
     while (iteration < maxIterations)
     {
         ++iteration;
 
-        const bool limited = limitPortVoltages();
-        linearisePorts();
+        // Limit and linearise -- unless this iteration starts from exactly the
+        // point the devices were last linearised at with the limiters at rest
+        // there, which is where every sample's first iteration starts. See
+        // "Linearisation cache" in Engine.h.
+        bool limited = false;
+
+        const bool reuse = cacheable
+                        && portLinearisationValid
+                        && std::memcmp(voltage, portLinearisedVoltage.data(), static_cast<size_t>(m) * sizeof(double)) == 0;
+
+        if (! reuse)
+        {
+            limited = limitPortVoltages();
+            linearisePorts();
+
+            // Only a limiter that left every voltage alone has its memory at
+            // this point, which is what makes these voltages the whole key.
+            if (cacheable && ! limited)
+            {
+                std::copy(voltage, voltage + m, portLinearisedVoltage.data());
+                portLinearisationValid = true;
+            }
+        }
+
         computePortResidual();
 
         // Converged when the last step was small *and* the circuit's equations
@@ -1127,11 +1207,11 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
         {
             bool residualSmall = true;
 
-            for (int p = 0; p < portCount; ++p)
+            for (int p = 0; p < m; ++p)
             {
-                const double v = portVoltage[static_cast<size_t>(p)];
+                const double v = voltage[p];
 
-                if (std::abs(portResidual[static_cast<size_t>(p)]) > convergenceAbsTolerance + convergenceRelTolerance * std::abs(v))
+                if (std::abs(residual[p]) > convergenceAbsTolerance + convergenceRelTolerance * std::abs(v))
                 {
                     residualSmall = false;
                     break;
@@ -1152,15 +1232,15 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
         }
 
         stepWasSmall = true;
-        for (int p = 0; p < portCount; ++p)
+        for (int p = 0; p < m; ++p)
         {
-            const double step = portResidual[static_cast<size_t>(p)];
-            const double v = portVoltage[static_cast<size_t>(p)] + step;
+            const double step = residual[p];
+            const double v = voltage[p] + step;
 
             if (std::abs(step) > convergenceAbsTolerance + convergenceRelTolerance * std::abs(v))
                 stepWasSmall = false;
 
-            portVoltage[static_cast<size_t>(p)] = v;
+            voltage[p] = v;
         }
     }
 
@@ -1302,15 +1382,20 @@ bool Circuit::solveWithDk(double vIn) noexcept
     // z = zLinear - W i.
     std::copy(linearSolution.begin(), linearSolution.end(), work.begin());
 
-    for (int p = 0; p < portCount; ++p)
     {
-        const double current = portCurrent[static_cast<size_t>(p)];
-        if (current == 0.0)
-            continue;
+        double* const target = work.data();
+        const double* const current = portCurrent.data();
 
-        const double* column = portTransfer.data() + static_cast<size_t>(p) * n;
-        for (size_t row = 0; row < n; ++row)
-            work[row] -= column[row] * current;
+        for (int p = 0; p < portCount; ++p)
+        {
+            const double i = current[p];
+            if (i == 0.0)
+                continue;
+
+            const double* column = portTransfer.data() + static_cast<size_t>(p) * n;
+            for (size_t row = 0; row < n; ++row)
+                target[row] -= column[row] * i;
+        }
     }
 
     writeBackSolution(false);
@@ -1451,6 +1536,9 @@ void Circuit::solveOperatingPoint() noexcept
             d.chargeCurrentPrevious = CircuitComponents::chargeCurrent(
                 d, nodeVoltage[static_cast<size_t>(d.anode)] - nodeVoltage[static_cast<size_t>(d.cathode)]);
     }
+
+    // Both of those are what a diode's linearise() reads.
+    invalidatePortLinearisation();
 }
 
 //==============================================================================
@@ -1503,9 +1591,11 @@ void Circuit::updateReactiveState() noexcept
 
     advanceSources();
 
+    const double* const node = nodeVoltage.data();
+
     for (auto& c : capacitors)
     {
-        const double v = nodeVoltage[static_cast<size_t>(c.a)] - nodeVoltage[static_cast<size_t>(c.b)];
+        const double v = node[static_cast<size_t>(c.a)] - node[static_cast<size_t>(c.b)];
         const double vEquivalent = c.vCapPrev + c.halfStepResistance * c.iPrev;
 
         c.iPrev = c.conductance * (v - vEquivalent);
@@ -1516,7 +1606,7 @@ void Circuit::updateReactiveState() noexcept
 
     for (auto& l : inductors)
     {
-        const double v = nodeVoltage[static_cast<size_t>(l.a)] - nodeVoltage[static_cast<size_t>(l.b)];
+        const double v = node[static_cast<size_t>(l.a)] - node[static_cast<size_t>(l.b)];
         const double ieq = -(l.iPrev + l.conductance * l.vPrev);
 
         l.iPrev = l.conductance * v - ieq;
@@ -1524,11 +1614,16 @@ void Circuit::updateReactiveState() noexcept
     }
 
     // The charge a slow diode holds at the end of this sample is what the next
-    // one starts from. One exponential per such diode; the rest skip it.
+    // one starts from. One exponential per such diode; the rest skip it. That
+    // charge is something the next linearise() reads, so the linearisation this
+    // sample ended on is not one the next can reuse.
     for (auto& d : diodes)
         if (d.transitScale > 0.0)
+        {
             d.chargeCurrentPrevious = CircuitComponents::chargeCurrent(
-                d, nodeVoltage[static_cast<size_t>(d.anode)] - nodeVoltage[static_cast<size_t>(d.cathode)]);
+                d, node[static_cast<size_t>(d.anode)] - node[static_cast<size_t>(d.cathode)]);
+            invalidatePortLinearisation();
+        }
 }
 
 float Circuit::process(float vIn)

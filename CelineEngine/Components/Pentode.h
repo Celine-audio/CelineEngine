@@ -350,7 +350,34 @@ namespace CircuitComponents
         double vGridLast = 0.0;
         double vScreenLast = 0.0;
         double vPlateLast = 0.0;
+
+        /** 1/MU, 1/KP, 1/KG1, 1/KG2, 1/KVB and 1/VA (zero when VA is off): the
+            constants the plate law divides by, taken once when the model is set
+            -- by deriveConstants(), which Circuit::addPentode() calls -- rather
+            than on every Newton iteration. The same divisions on the same
+            operands, so the same quotients. Like a diode's vCrit they
+            follow the model only through that call: a Pentode built by hand
+            needs it too. */
+        double invMu = 0.0;
+        double invKp = 0.0;
+        double invKg1 = 0.0;
+        double invKg2 = 0.0;
+        double invKvb = 0.0;
+        double invPlateSlopeVoltage = 0.0;
     };
+
+    /** Takes the reciprocals linearise() reads from the pentode's model. Call
+        whenever the model is set. */
+    inline void deriveConstants(Pentode& p) noexcept
+    {
+        const auto& model = p.model;
+        p.invMu = 1.0 / model.mu;
+        p.invKp = 1.0 / model.kp;
+        p.invKg1 = 1.0 / model.kg1;
+        p.invKg2 = 1.0 / model.kg2;
+        p.invKvb = 1.0 / model.kvb;
+        p.invPlateSlopeVoltage = model.plateSlopeVoltage > 0.0 ? 1.0 / model.plateSlopeVoltage : 0.0;
+    }
 
     //==========================================================================
     // Port interface -- see Ports.h.
@@ -446,13 +473,12 @@ namespace CircuitComponents
             return;
         }
 
-        // Reciprocals taken once and multiplied in rather than divided per
-        // use, as in Triode.h: the model has ten divisions in it and a divide is
-        // a dozen cycles that cannot overlap with itself. Same quotients, to
-        // within one rounding.
+        // The model's reciprocals come from deriveConstants(); the screen's is
+        // taken here, once, and multiplied in, as in Triode.h: a divide is a
+        // dozen cycles that cannot overlap with itself.
         const double invScreen = 1.0 / vScreen;
-        const double invKp = 1.0 / model.kp;
-        const double a = 1.0 / model.mu + vGrid * invScreen;
+        const double invKp = p.invKp;
+        const double a = p.invMu + vGrid * invScreen;
 
         double s = 0.0;
         double slope = 0.0;
@@ -471,8 +497,8 @@ namespace CircuitComponents
 
         // As in Triode.h: e1^(ex-1) = e1^ex / e1, with e1 strictly positive.
         const double shape = fastOrExactPow(e1, model.ex);
-        const double invKg2 = 1.0 / model.kg2;
-        const double invKg1 = 1.0 / model.kg1;
+        const double invKg2 = p.invKg2;
+        const double invKg1 = p.invKg1;
         const double dShapeDe1 = model.ex * shape / e1;
 
         // dE1 with respect to the two grids.
@@ -502,7 +528,7 @@ namespace CircuitComponents
         // Vpk = 0, where the plate current is zero anyway. Screen current is
         // untouched: it does not depend on the plate, which is the whole point
         // of a screen grid.
-        const double invKvb = 1.0 / model.kvb;
+        const double invKvb = p.invKvb;
         const double kneeRatio = vPlate * invKvb;
         const double arctangent = kneeRatio > 0.0 ? std::atan(kneeRatio) : 0.0;
         const double dArctangent = kneeRatio > 0.0
@@ -512,7 +538,7 @@ namespace CircuitComponents
         // The plate slope, on the same side of zero as the knee: below the
         // cathode there is no current for it to scale.
         const double slopeGain = model.plateSlopeVoltage > 0.0 && vPlate > 0.0
-                                   ? 1.0 / model.plateSlopeVoltage
+                                   ? p.invPlateSlopeVoltage
                                    : 0.0;
         const double plateSlope = 1.0 + slopeGain * vPlate;
 
