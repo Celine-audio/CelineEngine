@@ -1005,6 +1005,7 @@ class Circuit
     // sample's linearisation changes nothing, to the bit" holds that.
     //==========================================================================
     std::vector<double> portLinearisedVoltage; // where portCurrent and portJacobian were evaluated
+    bool portLinearisedFastMath = false;       // FastMath::isEnabled() when the cache was populated
     bool portLinearisationValid = false;
     bool linearisationIsPure = false; // no MOSFETs; fixed at buildPortList()
     bool reuseLinearisation = true;   // see setLinearisationCache()
@@ -1023,6 +1024,7 @@ class Circuit
     std::vector<int> activeRows;                // the current rows a reduced step keeps
     std::vector<double> activeSystem;           // I + D_a K_a, k x k
     std::vector<double> activeRhs;              // D_a r, then the solution
+    std::vector<double> activeImpedanceScratch; // gathered K_a rows for one device block (maxPortsPerDevice * m)
     std::vector<double> portImpedanceColumnMax; // the largest |K| down each column
     int lastActiveRowCount = 0;
 

@@ -54,13 +54,11 @@ amp sim, larger than any modelling detail below it. A hard-driven overdrive
 at 48 kHz aliases audibly.
 
 Oversampling is the only real fix — nothing downstream can remove energy that
-has already folded down. Everything else is mitigation, and two of them are
-free: **bandlimit the input** (a guitar has almost nothing above 8 kHz, and the
-aliasing you never generate costs nothing to remove), and **leave the valve
-interelectrode capacitance on**, since those capacitors are exactly what
-bandlimits each stage before the next one multiplies its harmonics up again.
-Turning that off to save 23% makes this worse, which is a tension worth knowing
-about before reaching for it.
+has already folded down. The one free mitigation is to **bandlimit the input**
+(a guitar has almost nothing above 8 kHz, and the aliasing you never generate
+costs nothing to remove); valve interelectrode capacitance is always on and
+naturally bandlimits each stage before the next one multiplies its harmonics up
+again.
 
 Note also that the circuit measurements in `benchmarks/` are at 1×, so budget
 with the table above: the op-amp overdrive at ~6% of a core per channel is
@@ -645,7 +643,7 @@ consequences worth knowing:
 - Pole frequencies are warped near Nyquist. Immaterial in the audio band, real
   above it.
 
-### A non-converged sample is used anyway
+### A non-converged sample is held
 
 On the DK path (most sheets) a sample gets `firstAttemptIterations = 32` Newton
 iterations. If those fail, continuation walks the device equations from the last
@@ -653,10 +651,13 @@ good state to this sample's in sub-steps, within `continuationBudget = 960`
 iterations in all (see `solveWithDk()`). Full Newton, used by small sheets and the
 operating-point solve, stops at `maxNewtonIterations = 64` instead.
 
-If a sample still does not converge, `nonConvergenceCount` increments and *the
-last state reached is used as the answer*. `process()` guards against non-finite
-output by dropping state, but a value that is merely wrong and finite passes
-through silently.
+If a sample still does not converge, `nonConvergenceCount` increments and **the
+sample is held**: ports and limiters return to where the sample began, node
+voltages and reactive state stay at the last converged sample (only AC sources
+advance), and the output repeats the last good sample. `process()` also guards
+against non-finite output by dropping state. Inside a run of consecutive held
+samples, continuation is retried only every `heldRetryInterval` (32) samples so
+an unsolvable fold cannot starve the audio thread.
 
 Check `getNonConvergenceCount()` after a session if a circuit sounds off. It
 should be zero.

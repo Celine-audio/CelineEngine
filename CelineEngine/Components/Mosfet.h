@@ -325,7 +325,7 @@ namespace CircuitComponents
         }
         else
         {
-            const double e = fastOrExactExp(std::max(x, -maxExponent));
+            const double e = fastOrExactExp(x);
             value = std::log1p(e);
             slope = e / (1.0 + e);
         }
@@ -442,7 +442,20 @@ namespace CircuitComponents
                     return true;
                 }
 
-                i = next > lo && next < hi ? next : 0.5 * (lo + hi);
+                if (! std::isfinite(next))
+                    return false;
+
+                if (next > lo && next < hi)
+                {
+                    i = next;
+                }
+                else
+                {
+                    if (! std::isfinite(lo) || ! std::isfinite(hi))
+                        return false;
+
+                    i = 0.5 * (lo + hi);
+                }
             }
 
             return false;
@@ -457,9 +470,10 @@ namespace CircuitComponents
 
             if (! (std::abs(unloaded) > 0.0))
             {
+                const double denom = 1.0 + rs * (g0 + d0);
                 current = unloaded;
-                dIdVgs = g0;
-                dIdVds = d0;
+                dIdVgs = g0 / denom;
+                dIdVds = d0 / denom;
                 return;
             }
 
@@ -490,17 +504,24 @@ namespace CircuitComponents
 
         double channel = 0.0, dIdVgs = 0.0, dIdVds = 0.0;
 
-        const double predicted = m.channelCurrentLast
-                               + m.slopeGateLast * (vgs - m.vgsLast)
-                               + m.slopeDrainLast * (vds - m.vdsLast);
+        if (model.sourceResistance > 0.0)
+        {
+            const double predicted = m.channelCurrentLast
+                                   + m.slopeGateLast * (vgs - m.vgsLast)
+                                   + m.slopeDrainLast * (vds - m.vdsLast);
 
-        evaluateMosfetTerminals(model, vgs, vds, channel, dIdVgs, dIdVds, predicted);
+            evaluateMosfetTerminals(model, vgs, vds, channel, dIdVgs, dIdVds, predicted);
 
-        m.channelCurrentLast = channel;
-        m.vgsLast = vgs;
-        m.vdsLast = vds;
-        m.slopeGateLast = dIdVgs;
-        m.slopeDrainLast = dIdVds;
+            m.channelCurrentLast = channel;
+            m.vgsLast = vgs;
+            m.vdsLast = vds;
+            m.slopeGateLast = dIdVgs;
+            m.slopeDrainLast = dIdVds;
+        }
+        else
+        {
+            evaluateMosfetChannelEitherWay(model, vgs, vds, channel, dIdVgs, dIdVds);
+        }
 
         // The body diode, source to drain: forward-biased by a negative Vds.
         // Across the terminals, not the channel: it is its own junction, and

@@ -48,12 +48,12 @@ namespace CircuitComponents
 
             x*log2(e) splits into an integer k and a fraction f in [-0.5, 0.5].
             2^k is assembled by writing the exponent field directly, and 2^f is
-            a seventh-order Taylor series in f -- whose next term is bounded by
-            2e-9 over that interval, so that is the error. */
+            an eighth-order Taylor series in f -- whose next term is bounded by
+            2e-10 over that interval, so that is the error. */
         inline double fastExp(double x) noexcept
         {
-            if (x > 709.0)
-                return std::numeric_limits<double>::infinity();
+            if (! (x <= 709.0))
+                return std::isnan(x) ? x : std::numeric_limits<double>::infinity();
 
             if (x < -708.0)
                 return 0.0;
@@ -103,10 +103,11 @@ namespace CircuitComponents
 
             auto exponent = static_cast<int>((bits >> 52) & 0x7FFULL) - 1023;
 
-            // Subnormals have no exponent to pull out; they never arise here,
-            // but falling back keeps the function total.
+            // Subnormals have no exponent to pull out; infinities have exponent 1024.
             if (exponent == -1023)
                 return std::log(x);
+            if (exponent == 1024)
+                return x;
 
             bits = (bits & 0x000FFFFFFFFFFFFFULL) | (1023ULL << 52);
             double mantissa;
@@ -146,8 +147,8 @@ namespace CircuitComponents
             exponent between 1.3 and 1.5. */
         inline double fastPow(double x, double y) noexcept
         {
-            if (x <= 0.0)
-                return 0.0;
+            if (! (x > 0.0))
+                return x <= 0.0 ? 0.0 : x;
 
             return fastExp(y * fastLog(x));
         }

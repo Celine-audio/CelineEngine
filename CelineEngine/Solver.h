@@ -4,6 +4,16 @@
 #include <cmath>
 #include <vector>
 
+#if ! defined(CELINE_RESTRICT)
+    #if defined(_MSC_VER)
+        #define CELINE_RESTRICT __restrict
+    #elif defined(__GNUC__) || defined(__clang__)
+        #define CELINE_RESTRICT __restrict__
+    #else
+        #define CELINE_RESTRICT
+    #endif
+#endif
+
 namespace CelineEngine
 {
     //==========================================================================
@@ -93,11 +103,11 @@ namespace CelineEngine
                 const double invPivot = 1.0 / pivot;
                 invDiagonal[static_cast<size_t>(k)] = invPivot;
 
-                double* pivotRowData = a + k * n;
+                const double* const CELINE_RESTRICT pivotRowData = a + k * n;
 
                 for (int row = k + 1; row < n; ++row)
                 {
-                    double* target = a + row * n;
+                    double* const CELINE_RESTRICT target = a + row * n;
                     const double factor = target[k] * invPivot;
                     target[k] = factor; // stored as the L factor
 
@@ -129,11 +139,11 @@ namespace CelineEngine
         /** Solves for the right-hand side using the factorisation from the last
             successful factorise() call. `rhs` (n elements) is overwritten with
             the solution. */
-        void solveInPlace(double* rhs) const noexcept
+        void solveInPlace(double* CELINE_RESTRICT rhs) const noexcept
         {
             const int n = dimension;
-            const double* t = transposed.data();
-            const double* inv = invDiagonal.data();
+            const double* const CELINE_RESTRICT t = transposed.data();
+            const double* const CELINE_RESTRICT inv = invDiagonal.data();
 
             // Apply the same row swaps the factorisation made.
             for (int k = 0; k < n; ++k)
@@ -164,10 +174,11 @@ namespace CelineEngine
                 if (x == 0.0)
                     continue;
 
-                const double* column = t + col * n + col + 1;
-                double* target = rhs + col + 1;
+                const double* const CELINE_RESTRICT column = t + col * n + col + 1;
+                double* const CELINE_RESTRICT target = rhs + col + 1;
+                const int count = n - 1 - col;
 
-                for (int row = 0; row < n - 1 - col; ++row)
+                for (int row = 0; row < count; ++row)
                     target[row] -= column[row] * x;
             }
 
@@ -183,7 +194,7 @@ namespace CelineEngine
                 if (x == 0.0)
                     continue;
 
-                const double* column = t + col * n;
+                const double* const CELINE_RESTRICT column = t + col * n;
 
                 for (int row = 0; row < col; ++row)
                     rhs[row] -= column[row] * x;
@@ -227,8 +238,8 @@ namespace CelineEngine
             The one statement of the elimination: factoriseAndSolve() and the
             reduced Newton step both call it, and a test holds them to the bit.
             False if a pivot vanishes. */
-        static bool eliminateAndSolve(double* a, double* rhs, int n,
-                                      double* invDiagonal = nullptr) noexcept
+        static bool eliminateAndSolve(double* CELINE_RESTRICT a, double* CELINE_RESTRICT rhs, int n,
+                                      double* CELINE_RESTRICT invDiagonal = nullptr) noexcept
         {
             // A Newton system is three to twelve rows on every circuit that has
             // one, solved once per iteration. With its size known at compile time
@@ -239,54 +250,62 @@ namespace CelineEngine
             {
                 switch (n)
                 {
-                    case 1: return eliminate<1>(a, rhs, n, a, n + 1);
-                    case 2: return eliminate<2>(a, rhs, n, a, n + 1);
-                    case 3: return eliminate<3>(a, rhs, n, a, n + 1);
-                    case 4: return eliminate<4>(a, rhs, n, a, n + 1);
-                    case 5: return eliminate<5>(a, rhs, n, a, n + 1);
-                    case 6: return eliminate<6>(a, rhs, n, a, n + 1);
-                    case 7: return eliminate<7>(a, rhs, n, a, n + 1);
-                    case 8: return eliminate<8>(a, rhs, n, a, n + 1);
-                    default: return eliminate<0>(a, rhs, n, a, n + 1);
+                    case 1: return eliminate<1, true>(a, rhs, n, nullptr);
+                    case 2: return eliminate<2, true>(a, rhs, n, nullptr);
+                    case 3: return eliminate<3, true>(a, rhs, n, nullptr);
+                    case 4: return eliminate<4, true>(a, rhs, n, nullptr);
+                    case 5: return eliminate<5, true>(a, rhs, n, nullptr);
+                    case 6: return eliminate<6, true>(a, rhs, n, nullptr);
+                    case 7: return eliminate<7, true>(a, rhs, n, nullptr);
+                    case 8: return eliminate<8, true>(a, rhs, n, nullptr);
+                    default: return eliminate<0, true>(a, rhs, n, nullptr);
                 }
             }
 
-            return eliminate<0>(a, rhs, n, invDiagonal, 1);
+            return eliminate<0, false>(a, rhs, n, invDiagonal);
         }
 
        private:
         /** eliminateAndSolve()'s elimination: factorise()'s, pivot for pivot, with
             the right-hand side swapped and reduced alongside each row. 1/U(k,k)
-            goes to inv[k * invStride]. `Fixed` is the size when it is known at
-            compile time, 0 when it is `n`; either way the arithmetic and its
-            order are the same, so the answers are too. */
-        template <int Fixed>
-        static bool eliminate(double* a, double* rhs, int n, double* inv, int invStride) noexcept
+            goes onto a's diagonal when `SelfDiag` is true, or into `inv[k]`
+            otherwise. `Fixed` is the size when it is known at compile time, 0
+            when it is `n`; either way the arithmetic and its order are the same,
+            so the answers are too. */
+        template <int Fixed, bool SelfDiag>
+        static bool eliminate(double* CELINE_RESTRICT a, double* CELINE_RESTRICT rhs, int n,
+                              double* CELINE_RESTRICT inv) noexcept
         {
             const int size = Fixed > 0 ? Fixed : n;
 
             for (int k = 0; k < size; ++k)
             {
                 const int pivotRow = pivotRowFor(a, size, k);
+                double* const pivotRowBase = a + k * size;
 
                 if (pivotRow != k)
                 {
-                    std::swap_ranges(a + k * size + k, a + k * size + size, a + pivotRow * size + k);
+                    std::swap_ranges(pivotRowBase + k, pivotRowBase + size, a + pivotRow * size + k);
                     std::swap(rhs[k], rhs[pivotRow]);
                 }
 
-                const double* pivotRowData = a + k * size;
-                const double pivot = pivotRowData[k];
+                const double pivot = pivotRowBase[k];
 
                 if (std::abs(pivot) < singularPivot)
                     return false;
 
                 const double invPivot = 1.0 / pivot;
-                inv[k * invStride] = invPivot;
+                if constexpr (SelfDiag)
+                    pivotRowBase[k] = invPivot;
+                else
+                    inv[k] = invPivot;
+
+                const double* const CELINE_RESTRICT pivotRowData = pivotRowBase;
+                const double rhsK = rhs[k];
 
                 for (int row = k + 1; row < size; ++row)
                 {
-                    double* target = a + row * size;
+                    double* const CELINE_RESTRICT target = a + row * size;
                     const double factor = target[k] * invPivot;
 
                     if (factor != 0.0)
@@ -294,7 +313,7 @@ namespace CelineEngine
                         for (int col = k + 1; col < size; ++col)
                             target[col] -= factor * pivotRowData[col];
 
-                        rhs[row] -= factor * rhs[k];
+                        rhs[row] -= factor * rhsK;
                     }
                 }
             }
@@ -305,7 +324,8 @@ namespace CelineEngine
             // independent of the others, which is what matters.
             for (int col = size - 1; col >= 0; --col)
             {
-                const double x = rhs[col] * inv[col * invStride];
+                const double invDiag = SelfDiag ? a[col * size + col] : inv[col];
+                const double x = rhs[col] * invDiag;
                 rhs[col] = x;
 
                 if (x == 0.0)

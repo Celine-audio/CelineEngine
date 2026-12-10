@@ -327,7 +327,9 @@ void Circuit::rebuildLinearSystem()
 
 double Circuit::sourceVoltage(const VoltageSource& source) const noexcept
 {
-    return source.volts + source.acAmplitude * std::sin(source.phase);
+    return source.acAmplitude != 0.0
+             ? source.volts + source.acAmplitude * std::sin(source.phase)
+             : source.volts;
 }
 
 void Circuit::buildDcSystem(double sourceScale) noexcept
@@ -473,6 +475,7 @@ void Circuit::buildPortList()
     activeRows.assign(m, 0);
     activeSystem.assign(m * m, 0.0);
     activeRhs.assign(m, 0.0);
+    activeImpedanceScratch.assign(static_cast<size_t>(CircuitComponents::maxPortsPerDevice) * m, 0.0);
     portImpedanceColumnMax.assign(m, 0.0);
 
     portLinearisedVoltage.assign(m, 0.0);
@@ -806,34 +809,55 @@ void Circuit::buildLinearCoefficients(double vIn) noexcept
         *coefficient++ = sourceVoltage(source);
 }
 
-void Circuit::solveLinearTerms(double* out) noexcept
+void Circuit::solveLinearTerms(double* CELINE_RESTRICT out) noexcept
 {
     CELINE_ENGINE_PROFILE_SCOPE(LinearSolve);
 
     // A column at a time, four columns a pass. Every row still adds its terms
     // one by one in term order, so the answer is the dot product's to the bit,
     // but the rows are independent of each other and the inner loop vectorises.
-    // Written as one dot product a row instead, each row was a chain of
-    // dependent multiply-adds as long as the sheet has terms: free on a tone
-    // stack's eight, and on a full amp's seventy or ninety slower than the two
-    // substitutions this replaced (+3-8% a sample on four of the six heavy amp
-    // sheets).
     const int n = systemSize;
     const int terms = linearTermCount;
     const auto stride = static_cast<size_t>(n);
-    const double* columns = linearTermColumns.data();
-    const double* coefficients = linearTermCoefficient.data();
-
-    std::fill(out, out + n, 0.0);
+    const double* const CELINE_RESTRICT columns = linearTermColumns.data();
+    const double* const CELINE_RESTRICT coefficients = linearTermCoefficient.data();
 
     int t = 0;
 
+    if (terms >= 4)
+    {
+        const double* const CELINE_RESTRICT a = columns;
+        const double* const CELINE_RESTRICT b = a + stride;
+        const double* const CELINE_RESTRICT c = b + stride;
+        const double* const CELINE_RESTRICT d = c + stride;
+        const double ka = coefficients[0];
+        const double kb = coefficients[1];
+        const double kc = coefficients[2];
+        const double kd = coefficients[3];
+
+        for (int row = 0; row < n; ++row)
+        {
+            double sum = 0.0;
+            sum += a[row] * ka;
+            sum += b[row] * kb;
+            sum += c[row] * kc;
+            sum += d[row] * kd;
+            out[row] = sum;
+        }
+
+        t = 4;
+    }
+    else
+    {
+        std::fill(out, out + n, 0.0);
+    }
+
     for (; t + 4 <= terms; t += 4)
     {
-        const double* a = columns + static_cast<size_t>(t) * stride;
-        const double* b = a + stride;
-        const double* c = b + stride;
-        const double* d = c + stride;
+        const double* const CELINE_RESTRICT a = columns + static_cast<size_t>(t) * stride;
+        const double* const CELINE_RESTRICT b = a + stride;
+        const double* const CELINE_RESTRICT c = b + stride;
+        const double* const CELINE_RESTRICT d = c + stride;
         const double ka = coefficients[t];
         const double kb = coefficients[t + 1];
         const double kc = coefficients[t + 2];
@@ -852,7 +876,7 @@ void Circuit::solveLinearTerms(double* out) noexcept
 
     for (; t < terms; ++t)
     {
-        const double* a = columns + static_cast<size_t>(t) * stride;
+        const double* const CELINE_RESTRICT a = columns + static_cast<size_t>(t) * stride;
         const double ka = coefficients[t];
 
         for (int row = 0; row < n; ++row)
@@ -974,43 +998,139 @@ int Circuit::solveReducedNewtonStep() noexcept
         return 1; // J is the identity: the residual is the step
 
     // S = I + D_a K_a and y = D_a r. Row i of D_a has entries only on its own
-    // device's two or three ports.
-    double* const system = activeSystem.data();
-    double* const rhsActive = activeRhs.data();
-    const double* const residual = portResidual.data();
+    // device's two or three ports. For small k, direct gather avoids scratch
+    // copy overhead; for larger k, gathering each device block's K_a rows once
+    // turns the inner multiply-add into a contiguous vectorisable loop.
+    double* const CELINE_RESTRICT system = activeSystem.data();
+    double* const CELINE_RESTRICT rhsActive = activeRhs.data();
+    const double* const CELINE_RESTRICT residual = portResidual.data();
 
-    for (int i = 0; i < k; ++i)
+    if (k < 6)
     {
-        const int row = active[i];
-        const int first = blockStart[row];
-        const int end = first + blockSize[row];
-        const double* const jacobianRow = jacobian + row * m;
-        double* const systemRow = system + i * k;
-        double y = 0.0;
-
-        for (int j = 0; j < k; ++j)
-            systemRow[j] = 0.0;
-
-        for (int c = first; c < end; ++c)
+        for (int i = 0; i < k; ++i)
         {
-            const double slope = jacobianRow[c];
-
-            if (slope == 0.0)
-                continue;
-
-            y += slope * residual[c];
-
-            // K's row for this port, restricted to the retained rows. Two to
-            // four of them, so this is a short loop over a gathered row rather
-            // than a dense product.
-            const double* const impedanceRow = impedance + c * m;
+            const int row = active[i];
+            const int first = blockStart[row];
+            const int end = first + blockSize[row];
+            const double* const CELINE_RESTRICT jacobianRow = jacobian + row * m;
+            double* const CELINE_RESTRICT systemRow = system + i * k;
+            double y = 0.0;
 
             for (int j = 0; j < k; ++j)
-                systemRow[j] += slope * impedanceRow[active[j]];
-        }
+                systemRow[j] = 0.0;
 
-        systemRow[i] += 1.0;
-        rhsActive[i] = y;
+            for (int c = first; c < end; ++c)
+            {
+                const double slope = jacobianRow[c];
+                if (slope == 0.0)
+                    continue;
+
+                y += slope * residual[c];
+                const double* const CELINE_RESTRICT impedanceRow = impedance + c * m;
+                for (int j = 0; j < k; ++j)
+                    systemRow[j] += slope * impedanceRow[active[j]];
+            }
+
+            systemRow[i] += 1.0;
+            rhsActive[i] = y;
+        }
+    }
+    else
+    {
+        double* const CELINE_RESTRICT scratch = activeImpedanceScratch.data();
+        int cachedBlockFirst = -1;
+
+        for (int i = 0; i < k; ++i)
+        {
+            const int row = active[i];
+            const int first = blockStart[row];
+            const int bSize = blockSize[row];
+            const double* const CELINE_RESTRICT jacobianRow = jacobian + row * m;
+            double* const CELINE_RESTRICT systemRow = system + i * k;
+            double y = 0.0;
+
+            if (first != cachedBlockFirst)
+            {
+                cachedBlockFirst = first;
+                for (int c = 0; c < bSize; ++c)
+                {
+                    const double* const CELINE_RESTRICT impedanceRow = impedance + (first + c) * m;
+                    double* const CELINE_RESTRICT gathered = scratch + c * k;
+                    for (int j = 0; j < k; ++j)
+                        gathered[j] = impedanceRow[active[j]];
+                }
+            }
+
+            const double* rowsPtr[CircuitComponents::maxPortsPerDevice];
+            double slopes[CircuitComponents::maxPortsPerDevice];
+            int nz = 0;
+
+            for (int c = 0; c < bSize; ++c)
+            {
+                const double slope = jacobianRow[first + c];
+                if (slope == 0.0)
+                    continue;
+
+                y += slope * residual[first + c];
+                rowsPtr[nz] = scratch + c * k;
+                slopes[nz] = slope;
+                ++nz;
+            }
+
+            if (nz == 0)
+            {
+                std::fill_n(systemRow, k, 0.0);
+            }
+            else if (nz == 1)
+            {
+                const double* const CELINE_RESTRICT g0 = rowsPtr[0];
+                const double s0 = slopes[0];
+                for (int j = 0; j < k; ++j)
+                    systemRow[j] = 0.0 + s0 * g0[j];
+            }
+            else if (nz == 2)
+            {
+                const double* const CELINE_RESTRICT g0 = rowsPtr[0];
+                const double* const CELINE_RESTRICT g1 = rowsPtr[1];
+                const double s0 = slopes[0];
+                const double s1 = slopes[1];
+                for (int j = 0; j < k; ++j)
+                {
+                    double sum = 0.0;
+                    sum += s0 * g0[j];
+                    sum += s1 * g1[j];
+                    systemRow[j] = sum;
+                }
+            }
+            else
+            {
+                const double* const CELINE_RESTRICT g0 = rowsPtr[0];
+                const double* const CELINE_RESTRICT g1 = rowsPtr[1];
+                const double* const CELINE_RESTRICT g2 = rowsPtr[2];
+                const double s0 = slopes[0];
+                const double s1 = slopes[1];
+                const double s2 = slopes[2];
+                for (int j = 0; j < k; ++j)
+                {
+                    double sum = 0.0;
+                    sum += s0 * g0[j];
+                    sum += s1 * g1[j];
+                    sum += s2 * g2[j];
+                    systemRow[j] = sum;
+                }
+
+                for (int idx = 3; idx < nz; ++idx)
+                {
+                    const double* const CELINE_RESTRICT gi = rowsPtr[idx];
+                    const double si = slopes[idx];
+                    for (int j = 0; j < k; ++j)
+                        systemRow[j] += si * gi[j];
+                }
+            }
+
+            systemRow[i] += 1.0;
+            rhsActive[i] = y;
+        }
     }
 
     {
@@ -1020,21 +1140,67 @@ int Circuit::solveReducedNewtonStep() noexcept
             return -1;
     }
 
-    // step = r - K_a z, a column of K at a time.
-    const double* const impedanceByColumn = portImpedanceByColumn.data();
-    double* const step = portResidual.data();
+    // step = r - K_a z, four non-zero columns of K at a time (exact order).
+    const double* const CELINE_RESTRICT impedanceByColumn = portImpedanceByColumn.data();
+    double* const CELINE_RESTRICT step = portResidual.data();
+
+    if (k < 4)
+    {
+        for (int j = 0; j < k; ++j)
+        {
+            const double z = rhsActive[j];
+            if (z == 0.0)
+                continue;
+
+            const double* const CELINE_RESTRICT col = impedanceByColumn + active[j] * m;
+            for (int p = 0; p < m; ++p)
+                step[p] -= col[p] * z;
+        }
+
+        return 1;
+    }
+
+    const double* batchCols[4];
+    double batchZ[4];
+    int batch = 0;
 
     for (int j = 0; j < k; ++j)
     {
         const double z = rhsActive[j];
-
         if (z == 0.0)
             continue;
 
-        const double* const column = impedanceByColumn + active[j] * m;
+        batchCols[batch] = impedanceByColumn + active[j] * m;
+        batchZ[batch] = z;
 
+        if (++batch == 4)
+        {
+            const double* const CELINE_RESTRICT c0 = batchCols[0];
+            const double* const CELINE_RESTRICT c1 = batchCols[1];
+            const double* const CELINE_RESTRICT c2 = batchCols[2];
+            const double* const CELINE_RESTRICT c3 = batchCols[3];
+            const double z0 = batchZ[0], z1 = batchZ[1], z2 = batchZ[2], z3 = batchZ[3];
+
+            for (int p = 0; p < m; ++p)
+            {
+                double s = step[p];
+                s -= c0[p] * z0;
+                s -= c1[p] * z1;
+                s -= c2[p] * z2;
+                s -= c3[p] * z3;
+                step[p] = s;
+            }
+
+            batch = 0;
+        }
+    }
+
+    for (int b = 0; b < batch; ++b)
+    {
+        const double* const CELINE_RESTRICT col = batchCols[b];
+        const double z = batchZ[b];
         for (int p = 0; p < m; ++p)
-            step[p] -= column[p] * z;
+            step[p] -= col[p] * z;
     }
 
     return 1;
@@ -1046,27 +1212,38 @@ void Circuit::computePortResidual() noexcept
 
     // F(v) = v - vOpen + K i(v),  J = I + K di/dv
     //
-    // K i a column at a time: each port's current is spread over every
-    // residual at once, rather than each residual summing all the currents
-    // in turn -- the same sums in the same order, so the same answer to the
-    // bit, but without every multiply-add waiting on the one before it.
-    //
-    // Raw pointers rather than the vectors. Every one of these is a std::vector
-    // member reached through `this`, so an indexed read or write goes through
-    // data() -- and a store through one of them is a store the compiler cannot
-    // prove does not alias another vector's data() pointer, which is stored in
-    // the same object. It therefore reloads each pointer from `this` on every
-    // element. Hoisted, the same arithmetic runs off registers. This is the
-    // single most repeated thing in the file.
+    // K i four non-zero columns at a time: same subtraction order, so the same
+    // answer to the bit, with a quarter the loads and stores on `residual`.
     const int m = portCount;
-    const double* const openVoltage = portOpenVoltage.data();
-    const double* const voltage = portVoltage.data();
-    const double* const current = portCurrent.data();
-    const double* const byColumn = portImpedanceByColumn.data();
-    double* const residual = portResidual.data();
+    const double* const CELINE_RESTRICT openVoltage = portOpenVoltage.data();
+    const double* const CELINE_RESTRICT voltage = portVoltage.data();
+    const double* const CELINE_RESTRICT current = portCurrent.data();
+    const double* const CELINE_RESTRICT byColumn = portImpedanceByColumn.data();
+    double* const CELINE_RESTRICT residual = portResidual.data();
 
-    for (int p = 0; p < m; ++p)
-        residual[p] = openVoltage[p] - voltage[p];
+    if (m < 4)
+    {
+        for (int p = 0; p < m; ++p)
+            residual[p] = openVoltage[p] - voltage[p];
+
+        for (int q = 0; q < m; ++q)
+        {
+            const double iq = current[q];
+            if (iq == 0.0)
+                continue;
+
+            const double* const CELINE_RESTRICT col = byColumn + static_cast<size_t>(q) * static_cast<size_t>(m);
+            for (int p = 0; p < m; ++p)
+                residual[p] -= col[p] * iq;
+        }
+
+        return;
+    }
+
+    const double* batchCols[4];
+    double batchI[4];
+    int batch = 0;
+    bool initialized = false;
 
     for (int q = 0; q < m; ++q)
     {
@@ -1074,9 +1251,57 @@ void Circuit::computePortResidual() noexcept
         if (iq == 0.0)
             continue;
 
-        const double* column = byColumn + static_cast<size_t>(q) * static_cast<size_t>(m);
+        batchCols[batch] = byColumn + static_cast<size_t>(q) * static_cast<size_t>(m);
+        batchI[batch] = iq;
+
+        if (++batch == 4)
+        {
+            const double* const CELINE_RESTRICT c0 = batchCols[0];
+            const double* const CELINE_RESTRICT c1 = batchCols[1];
+            const double* const CELINE_RESTRICT c2 = batchCols[2];
+            const double* const CELINE_RESTRICT c3 = batchCols[3];
+            const double i0 = batchI[0], i1 = batchI[1], i2 = batchI[2], i3 = batchI[3];
+
+            if (! initialized)
+            {
+                for (int p = 0; p < m; ++p)
+                {
+                    double r = openVoltage[p] - voltage[p];
+                    r -= c0[p] * i0;
+                    r -= c1[p] * i1;
+                    r -= c2[p] * i2;
+                    r -= c3[p] * i3;
+                    residual[p] = r;
+                }
+                initialized = true;
+            }
+            else
+            {
+                for (int p = 0; p < m; ++p)
+                {
+                    double r = residual[p];
+                    r -= c0[p] * i0;
+                    r -= c1[p] * i1;
+                    r -= c2[p] * i2;
+                    r -= c3[p] * i3;
+                    residual[p] = r;
+                }
+            }
+
+            batch = 0;
+        }
+    }
+
+    if (! initialized)
         for (int p = 0; p < m; ++p)
-            residual[p] -= column[p] * iq;
+            residual[p] = openVoltage[p] - voltage[p];
+
+    for (int b = 0; b < batch; ++b)
+    {
+        const double* const CELINE_RESTRICT col = batchCols[b];
+        const double iq = batchI[b];
+        for (int p = 0; p < m; ++p)
+            residual[p] -= col[p] * iq;
     }
 }
 
@@ -1104,17 +1329,19 @@ bool Circuit::solveFullNewtonStep() noexcept
     // device -- two or three of them -- and each is a run down every row
     // at once. Summed in the same order the row-at-a-time form used, so
     // the same answer to the bit.
-    double* const jacobian = portSolver.data();
+    double* const CELINE_RESTRICT jacobian = portSolver.data();
     const auto m = static_cast<size_t>(portCount);
-    const double* const jacobianByRow = portJacobian.data();
-    const double* const impedanceByColumn = portImpedanceByColumn.data();
-    double* const column = portJacobianColumn.data();
+    const double* const CELINE_RESTRICT jacobianByRow = portJacobian.data();
+    const double* const CELINE_RESTRICT impedanceByColumn = portImpedanceByColumn.data();
+    double* const CELINE_RESTRICT column = portJacobianColumn.data();
 
     for (const auto& [firstPort, blockSize] : deviceBlocks)
     {
         for (int q = firstPort; q < firstPort + blockSize; ++q)
         {
-            std::fill(column, column + m, 0.0);
+            const double* impCols[CircuitComponents::maxPortsPerDevice];
+            double slopes[CircuitComponents::maxPortsPerDevice];
+            int nz = 0;
 
             for (int r = firstPort; r < firstPort + blockSize; ++r)
             {
@@ -1122,9 +1349,60 @@ bool Circuit::solveFullNewtonStep() noexcept
                 if (slope == 0.0)
                     continue;
 
-                const double* const impedance = impedanceByColumn + static_cast<size_t>(r) * m;
+                impCols[nz] = impedanceByColumn + static_cast<size_t>(r) * m;
+                slopes[nz] = slope;
+                ++nz;
+            }
+
+            if (nz == 0)
+            {
+                std::fill(column, column + m, 0.0);
+            }
+            else if (nz == 1)
+            {
+                const double* const CELINE_RESTRICT k0 = impCols[0];
+                const double s0 = slopes[0];
                 for (size_t p = 0; p < m; ++p)
-                    column[p] += impedance[p] * slope;
+                    column[p] = 0.0 + k0[p] * s0;
+            }
+            else if (nz == 2)
+            {
+                const double* const CELINE_RESTRICT k0 = impCols[0];
+                const double* const CELINE_RESTRICT k1 = impCols[1];
+                const double s0 = slopes[0];
+                const double s1 = slopes[1];
+                for (size_t p = 0; p < m; ++p)
+                {
+                    double sum = 0.0;
+                    sum += k0[p] * s0;
+                    sum += k1[p] * s1;
+                    column[p] = sum;
+                }
+            }
+            else
+            {
+                const double* const CELINE_RESTRICT k0 = impCols[0];
+                const double* const CELINE_RESTRICT k1 = impCols[1];
+                const double* const CELINE_RESTRICT k2 = impCols[2];
+                const double s0 = slopes[0];
+                const double s1 = slopes[1];
+                const double s2 = slopes[2];
+                for (size_t p = 0; p < m; ++p)
+                {
+                    double sum = 0.0;
+                    sum += k0[p] * s0;
+                    sum += k1[p] * s1;
+                    sum += k2[p] * s2;
+                    column[p] = sum;
+                }
+
+                for (int idx = 3; idx < nz; ++idx)
+                {
+                    const double* const CELINE_RESTRICT ki = impCols[idx];
+                    const double si = slopes[idx];
+                    for (size_t p = 0; p < m; ++p)
+                        column[p] += ki[p] * si;
+                }
             }
 
             for (size_t p = 0; p < m; ++p)
@@ -1171,8 +1449,10 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
         // "Linearisation cache" in Engine.h.
         bool limited = false;
 
+        const bool fastMathNow = CircuitComponents::FastMath::isEnabled();
         const bool reuse = cacheable
                         && portLinearisationValid
+                        && portLinearisedFastMath == fastMathNow
                         && std::memcmp(voltage, portLinearisedVoltage.data(), static_cast<size_t>(m) * sizeof(double)) == 0;
 
         if (! reuse)
@@ -1185,6 +1465,7 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
             if (cacheable && ! limited)
             {
                 std::copy(voltage, voltage + m, portLinearisedVoltage.data());
+                portLinearisedFastMath = fastMathNow;
                 portLinearisationValid = true;
             }
         }
@@ -1379,12 +1660,34 @@ bool Circuit::solveWithDk(double vIn) noexcept
     }
 
     // Step three: put the converged device currents back into the circuit.
-    // z = zLinear - W i.
-    std::copy(linearSolution.begin(), linearSolution.end(), work.begin());
-
+    // z = zLinear - W i, four non-zero columns at a time (exact order).
     {
-        double* const target = work.data();
-        const double* const current = portCurrent.data();
+        const double* const CELINE_RESTRICT linear = linearSolution.data();
+        double* const CELINE_RESTRICT target = work.data();
+        const double* const CELINE_RESTRICT current = portCurrent.data();
+        const double* const CELINE_RESTRICT transfer = portTransfer.data();
+
+        if (portCount < 4)
+        {
+            std::copy(linear, linear + n, target);
+
+            for (int p = 0; p < portCount; ++p)
+            {
+                const double i = current[p];
+                if (i == 0.0)
+                    continue;
+
+                const double* const CELINE_RESTRICT col = transfer + static_cast<size_t>(p) * n;
+                for (size_t row = 0; row < n; ++row)
+                    target[row] -= col[row] * i;
+            }
+        }
+        else
+        {
+        const double* batchCols[4];
+        double batchI[4];
+        int batch = 0;
+        bool initialized = false;
 
         for (int p = 0; p < portCount; ++p)
         {
@@ -1392,9 +1695,57 @@ bool Circuit::solveWithDk(double vIn) noexcept
             if (i == 0.0)
                 continue;
 
-            const double* column = portTransfer.data() + static_cast<size_t>(p) * n;
+            batchCols[batch] = transfer + static_cast<size_t>(p) * n;
+            batchI[batch] = i;
+
+            if (++batch == 4)
+            {
+                const double* const CELINE_RESTRICT c0 = batchCols[0];
+                const double* const CELINE_RESTRICT c1 = batchCols[1];
+                const double* const CELINE_RESTRICT c2 = batchCols[2];
+                const double* const CELINE_RESTRICT c3 = batchCols[3];
+                const double i0 = batchI[0], i1 = batchI[1], i2 = batchI[2], i3 = batchI[3];
+
+                if (! initialized)
+                {
+                    for (size_t row = 0; row < n; ++row)
+                    {
+                        double z = linear[row];
+                        z -= c0[row] * i0;
+                        z -= c1[row] * i1;
+                        z -= c2[row] * i2;
+                        z -= c3[row] * i3;
+                        target[row] = z;
+                    }
+                    initialized = true;
+                }
+                else
+                {
+                    for (size_t row = 0; row < n; ++row)
+                    {
+                        double z = target[row];
+                        z -= c0[row] * i0;
+                        z -= c1[row] * i1;
+                        z -= c2[row] * i2;
+                        z -= c3[row] * i3;
+                        target[row] = z;
+                    }
+                }
+
+                batch = 0;
+            }
+        }
+
+        if (! initialized)
+            std::copy(linear, linear + n, target);
+
+        for (int b = 0; b < batch; ++b)
+        {
+            const double* const CELINE_RESTRICT col = batchCols[b];
+            const double i = batchI[b];
             for (size_t row = 0; row < n; ++row)
-                target[row] -= column[row] * i;
+                target[row] -= col[row] * i;
+        }
         }
     }
 

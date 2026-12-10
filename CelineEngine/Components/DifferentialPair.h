@@ -138,38 +138,42 @@ namespace CircuitComponents
             return;
         }
 
+        const double d = std::min(degeneration, 1.0 - 1.0e-9);
         const double sign = u < 0.0 ? -1.0 : 1.0;
         const double target = std::abs(u);
-        const double bare = 1.0 - degeneration;
+        const double bare = 1.0 - d;
 
-        // The largest fraction a double can hold below one. tanh of anything
-        // past about 19 *is* 1.0 in double precision, and atanh(1) is infinite,
-        // so a guess allowed to reach it turns the next step into a NaN. The
-        // whole tail on one side is this, to sixteen figures.
-        const double all = std::nextafter(1.0, 0.0);
-        double guess = std::min(std::tanh(target), all);
-
-        for (int i = 0; i < 40; ++i)
+        // Solve in y = atanh(x) rather than x:
+        //     g(y) = (1 - d) y + d tanh(y) - target = 0
+        //     g'(y) = (1 - d) + d (1 - tanh(y)^2) in [1 - d, 1]
+        // Singularity-free (no atanh(1)), strictly monotone, and converges in
+        // 2-3 Newton steps. Past y = 19, tanh(y) == 1.0 in double precision.
+        if (target - d > 19.0 * bare)
         {
-            const double residual = bare * std::atanh(guess) + degeneration * guess - target;
-            const double derivative = bare / (1.0 - guess * guess) + degeneration;
-            double next = guess - residual / derivative;
+            x = sign;
+            slope = 0.0;
+            return;
+        }
 
-            if (next >= all)
-                next = std::min(0.5 * (guess + 1.0), all);
+        double y = target;
+        double th = std::tanh(y);
 
-            if (next < 0.0)
-                next = 0.5 * guess;
+        for (int i = 0; i < 16; ++i)
+        {
+            const double sech2 = 1.0 - th * th;
+            const double residual = bare * y + d * th - target;
+            const double derivative = bare + d * sech2;
+            const double step = residual / derivative;
+            y = std::max(0.0, y - step);
+            th = std::tanh(y);
 
-            const bool settled = std::abs(next - guess) <= 1.0e-15 + 1.0e-13 * guess;
-            guess = next;
-
-            if (settled)
+            if (std::abs(step) <= 1.0e-15 + 1.0e-13 * y)
                 break;
         }
 
-        x = sign * guess;
-        slope = 1.0 / (bare / (1.0 - guess * guess) + degeneration);
+        const double sech2 = 1.0 - th * th;
+        x = sign * th;
+        slope = sech2 / (bare + d * sech2);
     }
 
     inline void linearise(const DifferentialPair& d, const double* v, DeviceLinearisation& out) noexcept

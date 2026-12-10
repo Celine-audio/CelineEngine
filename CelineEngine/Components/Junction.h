@@ -49,12 +49,24 @@ namespace CircuitComponents
                                    double& current,
                                    double& conductance) noexcept
     {
-        const double e = fastOrExactExp(std::min(v / scaleVoltage, maxExponent));
+        const double x = v / scaleVoltage;
 
-        current = saturationCurrent * (e - 1.0) + gmin * v;
-        conductance = saturationCurrent * e / scaleVoltage + gmin;
+        if (x <= maxExponent)
+        {
+            const double e = fastOrExactExp(x);
 
-        return e;
+            current = saturationCurrent * (e - 1.0) + gmin * v;
+            conductance = saturationCurrent * e / scaleVoltage + gmin;
+
+            return e;
+        }
+
+        // C1 linear continuation past maxExponent so current and conductance
+        // remain exact derivatives of one another if Newton ever wanders there.
+        const double eMax = fastOrExactExp(maxExponent);
+        current = saturationCurrent * (eMax * (1.0 + (x - maxExponent)) - 1.0) + gmin * v;
+        conductance = saturationCurrent * eMax / scaleVoltage + gmin;
+        return eMax;
     }
 
     /**
@@ -86,7 +98,7 @@ namespace CircuitComponents
     */
     inline double limitJunctionVoltage(double vNew, double vOld, double vte, double vCrit) noexcept
     {
-        if (vNew > vCrit && std::abs(vNew - vOld) > 2.0 * vte)
+        if (vNew > std::max(vCrit, 0.0) && std::abs(vNew - vOld) > 2.0 * vte)
         {
             if (vOld > 0.0)
             {
@@ -95,7 +107,7 @@ namespace CircuitComponents
             }
             else
             {
-                // vNew > vCrit > 0 here, so the logarithm is always well defined.
+                // vNew > max(vCrit, 0) > 0 here, so the logarithm is always well defined.
                 vNew = vte * fastOrExactLog(vNew / vte);
             }
         }
