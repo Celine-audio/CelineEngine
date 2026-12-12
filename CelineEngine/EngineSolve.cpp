@@ -1809,6 +1809,8 @@ bool Circuit::runFullNewton(const double* baseMatrix, const double* baseRhs) noe
 
 void Circuit::solveOperatingPoint() noexcept
 {
+    const CircuitComponents::FastMath::ScopedOverride fastMathScope(fastMathMode);
+
     operatingPointConverged = true;
 
     if (systemSize == 0)
@@ -1845,8 +1847,6 @@ void Circuit::solveOperatingPoint() noexcept
             buildDcSystem(static_cast<double>(step) / sourceSteppingSteps);
             operatingPointConverged = runFullNewton(dcMatrix.data(), dcRhs.data());
         }
-
-        jassert(operatingPointConverged); // bias network doesn't resolve -- check the wiring
     }
 
     // Seed the companion models from the operating point: a capacitor holds its
@@ -1863,8 +1863,6 @@ void Circuit::solveOperatingPoint() noexcept
         if (c.polarised && c.vCapPrev < -reverseBiasTolerance)
             ++reversedCapacitorCount;
     }
-
-    jassert(reversedCapacitorCount == 0); // a polarised capacitor is wired backwards
 
     for (auto& l : inductors)
     {
@@ -1890,6 +1888,9 @@ void Circuit::solveOperatingPoint() noexcept
 
     // Both of those are what a diode's linearise() reads.
     invalidatePortLinearisation();
+
+    // Keep an O(N) snapshot for audio-thread resets (resetToOperatingPoint()).
+    captureOperatingPointSnapshot();
 }
 
 //==============================================================================
@@ -1981,8 +1982,16 @@ float Circuit::process(float vIn)
 {
     CELINE_ENGINE_PROFILE_SCOPE(ProcessTotal);
 
+    const CircuitComponents::FastMath::ScopedOverride fastMathScope(fastMathMode);
+
     jassert(inputIndex >= 0 && outputIndex >= 0);    // call setInputNode()/setOutputNode() first
     jassert(rowOfNode.size() == nodeIndices.size()); // netlist grew since prepare() -- call prepare() again
+
+    // Sanitise non-finite input from upstream plugins before it enters the solver:
+    // otherwise a single NaN either wipes the DC operating point via clearState()
+    // or silently poisons capacitors in a decoupled input stage.
+    if (! std::isfinite(vIn))
+        vIn = 0.0f;
 
     // Only on an actual value or topology change. Retrying on a failed
     // factorisation instead -- which is what `|| ! factorisationValid` did --

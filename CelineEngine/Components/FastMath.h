@@ -33,15 +33,42 @@ namespace CircuitComponents
 {
     namespace FastMath
     {
-        /** Process-wide. Set through setEnabled() rather than written directly. */
+        /** Process-wide default. Set through setEnabled() rather than written directly. */
         inline std::atomic<bool> enabled{false};
+
+        /** Per-thread override set by ScopedOverride while a Circuit runs; negative
+            means no override (fall back to the process-wide default). */
+        inline thread_local int threadOverride = -1;
 
         inline void setEnabled(bool shouldUseFastMath) noexcept
         {
             enabled.store(shouldUseFastMath, std::memory_order_relaxed);
         }
 
-        inline bool isEnabled() noexcept { return enabled.load(std::memory_order_relaxed); }
+        inline bool isEnabled() noexcept
+        {
+            const int local = threadOverride;
+            return local >= 0 ? (local != 0) : enabled.load(std::memory_order_relaxed);
+        }
+
+        /** Temporarily overrides FastMath on the calling thread for a single Circuit
+            evaluation, so independent plugin instances do not clobber each other. */
+        struct ScopedOverride
+        {
+            int previous;
+
+            explicit ScopedOverride(int mode) noexcept
+                : previous(threadOverride)
+            {
+                if (mode >= 0)
+                    threadOverride = mode;
+            }
+
+            ~ScopedOverride() noexcept { threadOverride = previous; }
+
+            ScopedOverride(const ScopedOverride&) = delete;
+            ScopedOverride& operator=(const ScopedOverride&) = delete;
+        };
 
         //======================================================================
         /** exp(x), by splitting into a power of two and a polynomial.

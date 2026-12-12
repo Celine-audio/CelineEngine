@@ -887,6 +887,14 @@ void Circuit::prepare(double sampleRate)
     // needs and is what decides how big the per-sample Newton actually is.
     buildPortList();
 
+    // Pre-size the DC operating point snapshot so captureOperatingPointSnapshot() never allocates.
+    dcOperatingPointValid = false;
+    dcNodeVoltage.assign(numNodes, 0.0);
+    dcPortVoltage.assign(static_cast<size_t>(portCount), 0.0);
+    dcCapVoltage.assign(capacitors.size(), 0.0);
+    dcInductorCurrent.assign(inductors.size(), 0.0);
+    dcDiodeChargeCurrent.assign(diodes.size(), 0.0);
+
     // Pick a strategy. DK replaces an n x n Newton with an m x m one, having
     // paid up front to eliminate everything linear -- so it wins exactly when
     // the ports are the small part of the circuit. When they aren't, the
@@ -1005,10 +1013,71 @@ void Circuit::clearState() noexcept
     heldInARow = 0;
 }
 
+void Circuit::captureOperatingPointSnapshot() noexcept
+{
+    if (dcNodeVoltage.size() != nodeVoltage.size()
+        || dcPortVoltage.size() != portVoltage.size()
+        || dcCapVoltage.size() != capacitors.size()
+        || dcInductorCurrent.size() != inductors.size()
+        || dcDiodeChargeCurrent.size() != diodes.size())
+    {
+        dcOperatingPointValid = false;
+        return;
+    }
+
+    std::copy(nodeVoltage.begin(), nodeVoltage.end(), dcNodeVoltage.begin());
+    std::copy(portVoltage.begin(), portVoltage.end(), dcPortVoltage.begin());
+
+    for (size_t i = 0; i < capacitors.size(); ++i)
+        dcCapVoltage[i] = capacitors[i].vCapPrev;
+
+    for (size_t i = 0; i < inductors.size(); ++i)
+        dcInductorCurrent[i] = inductors[i].iPrev;
+
+    for (size_t i = 0; i < diodes.size(); ++i)
+        dcDiodeChargeCurrent[i] = diodes[i].chargeCurrentPrevious;
+
+    dcOperatingPointValid = true;
+}
+
+void Circuit::restoreOperatingPointSnapshot() noexcept
+{
+    clearState();
+
+    if (! dcOperatingPointValid)
+        return;
+
+    std::copy(dcNodeVoltage.begin(), dcNodeVoltage.end(), nodeVoltage.begin());
+    std::copy(dcPortVoltage.begin(), dcPortVoltage.end(), portVoltage.begin());
+
+    for (size_t i = 0; i < capacitors.size(); ++i)
+    {
+        capacitors[i].vCapPrev = dcCapVoltage[i];
+        capacitors[i].iPrev = 0.0;
+    }
+
+    for (size_t i = 0; i < inductors.size(); ++i)
+    {
+        inductors[i].vPrev = 0.0;
+        inductors[i].iPrev = dcInductorCurrent[i];
+    }
+
+    for (size_t i = 0; i < diodes.size(); ++i)
+        diodes[i].chargeCurrentPrevious = dcDiodeChargeCurrent[i];
+
+    settleLimiters(dcPortVoltage);
+    invalidatePortLinearisation();
+}
+
 void Circuit::reset()
 {
     clearState();
     solveOperatingPoint();
+}
+
+void Circuit::resetToOperatingPoint() noexcept
+{
+    restoreOperatingPointSnapshot();
 }
 
 //==========================================================================

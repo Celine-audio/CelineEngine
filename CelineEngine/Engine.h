@@ -399,6 +399,19 @@ class Circuit
     /** Clears all reactive state and re-solves the DC operating point. */
     void reset();
 
+    /** Real-time-safe reset to the cached DC operating point solved during prepare().
+        Restores capacitor/inductor/port state in O(N) without running Newton or
+        allocating. Falls back to clearState() if no operating point has been cached. */
+    void resetToOperatingPoint() noexcept;
+
+    /** Per-instance fast-math setting. Overrides the process-wide FastMath flag while
+        this circuit solves or processes samples, so multiple instances stay isolated. */
+    void setFastMath(bool shouldUseFastMath) noexcept
+    {
+        fastMathMode = shouldUseFastMath ? 1 : 0;
+        invalidatePortLinearisation();
+    }
+
     //==========================================================================
     // Per-sample processing
     //==========================================================================
@@ -1038,4 +1051,19 @@ class Circuit
     int nonConvergenceCount = 0;
     int heldInARow = 0; // samples held since the last one that converged; see heldRetryInterval
     int reversedCapacitorCount = 0;
+
+    // Per-instance FastMath override: -1 = inherit global FastMath::isEnabled(), 0 = exact, 1 = fast.
+    int fastMathMode = -1;
+
+    // Cached DC operating point snapshot (sized in prepare(), populated by solveOperatingPoint())
+    // so resetToOperatingPoint() can restore resting bias in O(N) on the audio thread.
+    bool dcOperatingPointValid = false;
+    std::vector<double> dcNodeVoltage;
+    std::vector<double> dcPortVoltage;
+    std::vector<double> dcCapVoltage;
+    std::vector<double> dcInductorCurrent;
+    std::vector<double> dcDiodeChargeCurrent;
+
+    void captureOperatingPointSnapshot() noexcept;
+    void restoreOperatingPointSnapshot() noexcept;
 };
