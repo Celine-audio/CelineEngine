@@ -73,9 +73,12 @@ namespace CelineEngine
         /** In-place LU decomposition with partial pivoting.
             Returns false if the matrix is singular, in which case the stored
             factorisation must not be used. */
-        bool factorise() noexcept
+        bool factorise() noexcept { return factorise(dimension); }
+
+        /** In-place LU decomposition of an n x n system stored row-major with stride n
+            at the start of matrix (n <= dimension). Zero allocations. */
+        bool factorise(int n) noexcept
         {
-            const int n = dimension;
             double* a = matrix.data();
 
             for (int k = 0; k < n; ++k)
@@ -139,9 +142,11 @@ namespace CelineEngine
         /** Solves for the right-hand side using the factorisation from the last
             successful factorise() call. `rhs` (n elements) is overwritten with
             the solution. */
-        void solveInPlace(double* CELINE_RESTRICT rhs) const noexcept
+        void solveInPlace(double* CELINE_RESTRICT rhs) const noexcept { solveInPlace(rhs, dimension); }
+
+        /** Solves an n x n system using the factorisation from factorise(n). */
+        void solveInPlace(double* CELINE_RESTRICT rhs, int n) const noexcept
         {
-            const int n = dimension;
             const double* const CELINE_RESTRICT t = transposed.data();
             const double* const CELINE_RESTRICT inv = invDiagonal.data();
 

@@ -861,8 +861,9 @@ class Circuit
 
     /** Replaces portResidual with Newton's step, J step = residual: reduced when
         few enough rows matter, the full m x m otherwise. False when the system is
-        singular. */
-    bool solveNewtonStep() noexcept;
+        singular. When `tryReuseFactorisation` is true, reuses the cached reduced
+        LU factorisation from the previous iteration (Shamanskii polishing) if valid. */
+    bool solveNewtonStep(bool tryReuseFactorisation = false) noexcept;
 
     /** The full step: builds J = I + K di/dv and solves it. False when singular. */
     bool solveFullNewtonStep() noexcept;
@@ -871,7 +872,10 @@ class Circuit
         step replaces portResidual. 1 when it was taken, 0 when so many rows
         matter that the full step is cheaper, -1 when the system is singular.
         See setReducedNewtonStep(). */
-    int solveReducedNewtonStep() noexcept;
+    int solveReducedNewtonStep(bool tryReuseFactorisation = false) noexcept;
+
+    /** Applies step = r - K_a z into portResidual (four columns at a time). */
+    void applyReducedNewtonBackSubstitute(int k) noexcept;
 
     /** The full-matrix Newton, stamping devices into the whole n x n system and
         re-factorising each iteration. Slower than DK and only used for the
@@ -1040,6 +1044,16 @@ class Circuit
     std::vector<double> activeImpedanceScratch; // gathered K_a rows for one device block (maxPortsPerDevice * m)
     std::vector<double> portImpedanceColumnMax; // the largest |K| down each column
     int lastActiveRowCount = 0;
+
+    // Cached LU factorisation of S = I + D_a K_a for Shamanskii polishing steps on
+    // large reduced systems (k >= shamanskiiMinK), avoiding O(k^3) re-factorisation
+    // while port voltages stay close to the point where S was factorised.
+    static constexpr int shamanskiiMinK = 8;
+    CelineEngine::DenseSolver activeSolver;
+    std::vector<double> cachedActiveJacobian; // saved active rows of D for D_a r on reused steps
+    int cachedActiveK = 0;
+    bool cachedActiveValid = false;
+    double cachedActiveDrift = 0.0; // cumulative max |dv| since activeSolver was factorised
 
     SolverStrategy requestedStrategy = SolverStrategy::Auto;
     SolverStrategy activeStrategy = SolverStrategy::DiscreteK;

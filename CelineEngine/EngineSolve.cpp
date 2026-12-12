@@ -323,6 +323,7 @@ void Circuit::rebuildLinearSystem()
     // Every netlist setter comes through here, and any of them may have changed
     // a device model out from under a cached linearisation.
     invalidatePortLinearisation();
+    cachedActiveValid = false;
 }
 
 double Circuit::sourceVoltage(const VoltageSource& source) const noexcept
@@ -478,6 +479,12 @@ void Circuit::buildPortList()
     activeImpedanceScratch.assign(static_cast<size_t>(CircuitComponents::maxPortsPerDevice) * m, 0.0);
     portImpedanceColumnMax.assign(m, 0.0);
 
+    activeSolver.resize(portCount);
+    cachedActiveJacobian.assign(static_cast<size_t>(CircuitComponents::maxPortsPerDevice) * m, 0.0);
+    cachedActiveK = 0;
+    cachedActiveValid = false;
+    cachedActiveDrift = 0.0;
+
     portLinearisedVoltage.assign(m, 0.0);
     invalidatePortLinearisation();
     linearisationIsPure = mosfets.empty();
@@ -586,6 +593,7 @@ void Circuit::linearisePorts() noexcept
 void Circuit::readPortVoltagesFromNodes() noexcept
 {
     invalidatePortLinearisation();
+    cachedActiveValid = false;
 
     for (int p = 0; p < portCount; ++p)
     {
@@ -935,32 +943,117 @@ bool Circuit::writeBackSolution(bool checkConvergence) noexcept
     return converged;
 }
 
-int Circuit::solveReducedNewtonStep() noexcept
+void Circuit::applyReducedNewtonBackSubstitute(int k) noexcept
 {
-    // J = I + K D, with D = di/dv block diagonal. A current row of D that is
-    // all but zero -- a grid that is not conducting, a junction that is off --
-    // adds nothing to J, so D is really just the k rows that are not, and
-    //
-    //     J^-1 = I - K_a (I_k + D_a K_a)^-1 D_a        (Woodbury)
-    //
-    // turns the m x m solve into a k x k one. On a valve amp most grids
-    // conduct only on peaks, so k is about two thirds of m and the
-    // factorisation a third or less of what it was.
-    //
-    // A row is left out only when nothing it adds to any entry of J reaches
-    // activeRowThreshold, against J's unit diagonal. The step is then a
-    // Newton step on a Jacobian that much from exact: still quadratic, still
-    // the same root. Measured on a full VH4 against the full step: within
-    // -143 dB of peak, the same iteration count to the sample.
-    //
-    // Plain ints and hoisted pointers throughout. Everything below is a few
-    // dozen multiplies against a handful of rows, so what this costs is not the
-    // arithmetic -- it is every index, every vector's data() and every size_t
-    // product around it. A Newton step on a three-valve preamp was assembling
-    // and solving a 5 x 5 with more overhead than that.
+    // step = r - K_a z, four non-zero columns of K at a time (exact order).
+    const int m = portCount;
+    const int* const active = activeRows.data();
+    const double* const CELINE_RESTRICT rhsActive = activeRhs.data();
+    const double* const CELINE_RESTRICT impedanceByColumn = portImpedanceByColumn.data();
+    double* const CELINE_RESTRICT step = portResidual.data();
+
+    if (k < 4)
+    {
+        for (int j = 0; j < k; ++j)
+        {
+            const double z = rhsActive[j];
+            if (z == 0.0)
+                continue;
+
+            const double* const CELINE_RESTRICT col = impedanceByColumn + active[j] * m;
+            for (int p = 0; p < m; ++p)
+                step[p] -= col[p] * z;
+        }
+
+        return;
+    }
+
+    const double* batchCols[4];
+    double batchZ[4];
+    int batch = 0;
+
+    for (int j = 0; j < k; ++j)
+    {
+        const double z = rhsActive[j];
+        if (z == 0.0)
+            continue;
+
+        batchCols[batch] = impedanceByColumn + active[j] * m;
+        batchZ[batch] = z;
+
+        if (++batch == 4)
+        {
+            const double* const CELINE_RESTRICT c0 = batchCols[0];
+            const double* const CELINE_RESTRICT c1 = batchCols[1];
+            const double* const CELINE_RESTRICT c2 = batchCols[2];
+            const double* const CELINE_RESTRICT c3 = batchCols[3];
+            const double z0 = batchZ[0], z1 = batchZ[1], z2 = batchZ[2], z3 = batchZ[3];
+
+            for (int p = 0; p < m; ++p)
+            {
+                double s = step[p];
+                s -= c0[p] * z0;
+                s -= c1[p] * z1;
+                s -= c2[p] * z2;
+                s -= c3[p] * z3;
+                step[p] = s;
+            }
+
+            batch = 0;
+        }
+    }
+
+    for (int b = 0; b < batch; ++b)
+    {
+        const double* const CELINE_RESTRICT col = batchCols[b];
+        const double z = batchZ[b];
+        for (int p = 0; p < m; ++p)
+            step[p] -= col[p] * z;
+    }
+}
+
+int Circuit::solveReducedNewtonStep(bool tryReuseFactorisation) noexcept
+{
     const int m = portCount;
     const int* const blockStart = portBlockStart.data();
     const int* const blockSize = portBlockSize.data();
+
+    // Shamanskii polishing: reuse the cached LU factorisation of S = I + D_a K_a from the
+    // previous iteration, paying only O(k^2) triangular substitution instead of O(k^3).
+    if (tryReuseFactorisation && cachedActiveValid)
+    {
+        const int k = cachedActiveK;
+        const int* const active = activeRows.data();
+        const double* const CELINE_RESTRICT savedD = cachedActiveJacobian.data();
+        const double* const CELINE_RESTRICT residual = portResidual.data();
+        double* const CELINE_RESTRICT rhsActive = activeRhs.data();
+
+        for (int i = 0; i < k; ++i)
+        {
+            const int row = active[i];
+            const int first = blockStart[row];
+            const int bSize = blockSize[row];
+            const double* const slopes = savedD + i * CircuitComponents::maxPortsPerDevice;
+
+            double y = 0.0;
+            for (int c = 0; c < bSize; ++c)
+                y += slopes[c] * residual[first + c];
+
+            rhsActive[i] = y;
+        }
+
+        {
+            CELINE_ENGINE_PROFILE_SCOPE(StepEliminate);
+            activeSolver.solveInPlace(rhsActive, k);
+        }
+
+        lastActiveRowCount += k;
+        applyReducedNewtonBackSubstitute(k);
+        return 1;
+    }
+
+    cachedActiveValid = false;
+
     const double* const jacobian = portJacobian.data();
     const double* const impedance = portImpedance.data();
     const double* const columnMax = portImpedanceColumnMax.data();
@@ -997,11 +1090,10 @@ int Circuit::solveReducedNewtonStep() noexcept
     if (k == 0)
         return 1; // J is the identity: the residual is the step
 
-    // S = I + D_a K_a and y = D_a r. Row i of D_a has entries only on its own
-    // device's two or three ports. For small k, direct gather avoids scratch
-    // copy overhead; for larger k, gathering each device block's K_a rows once
-    // turns the inner multiply-add into a contiguous vectorisable loop.
-    double* const CELINE_RESTRICT system = activeSystem.data();
+    // For large systems (k >= shamanskiiMinK), assemble directly into activeSolver.data()
+    // so the LU factorisation can be reused by subsequent polishing iterations.
+    const bool keepFactors = k >= shamanskiiMinK;
+    double* const CELINE_RESTRICT system = keepFactors ? activeSolver.data() : activeSystem.data();
     double* const CELINE_RESTRICT rhsActive = activeRhs.data();
     const double* const CELINE_RESTRICT residual = portResidual.data();
 
@@ -1038,6 +1130,7 @@ int Circuit::solveReducedNewtonStep() noexcept
     else
     {
         double* const CELINE_RESTRICT scratch = activeImpedanceScratch.data();
+        double* const CELINE_RESTRICT savedD = cachedActiveJacobian.data();
         int cachedBlockFirst = -1;
 
         for (int i = 0; i < k; ++i)
@@ -1068,6 +1161,8 @@ int Circuit::solveReducedNewtonStep() noexcept
             for (int c = 0; c < bSize; ++c)
             {
                 const double slope = jacobianRow[first + c];
+                if (keepFactors)
+                    savedD[i * CircuitComponents::maxPortsPerDevice + c] = slope;
                 if (slope == 0.0)
                     continue;
 
@@ -1136,73 +1231,23 @@ int Circuit::solveReducedNewtonStep() noexcept
     {
         CELINE_ENGINE_PROFILE_SCOPE(StepEliminate);
 
-        if (! CelineEngine::DenseSolver::eliminateAndSolve(system, rhsActive, k))
+        if (keepFactors)
+        {
+            if (! activeSolver.factorise(k))
+                return -1;
+
+            activeSolver.solveInPlace(rhsActive, k);
+            cachedActiveK = k;
+            cachedActiveValid = true;
+            cachedActiveDrift = 0.0;
+        }
+        else if (! CelineEngine::DenseSolver::eliminateAndSolve(system, rhsActive, k))
+        {
             return -1;
-    }
-
-    // step = r - K_a z, four non-zero columns of K at a time (exact order).
-    const double* const CELINE_RESTRICT impedanceByColumn = portImpedanceByColumn.data();
-    double* const CELINE_RESTRICT step = portResidual.data();
-
-    if (k < 4)
-    {
-        for (int j = 0; j < k; ++j)
-        {
-            const double z = rhsActive[j];
-            if (z == 0.0)
-                continue;
-
-            const double* const CELINE_RESTRICT col = impedanceByColumn + active[j] * m;
-            for (int p = 0; p < m; ++p)
-                step[p] -= col[p] * z;
-        }
-
-        return 1;
-    }
-
-    const double* batchCols[4];
-    double batchZ[4];
-    int batch = 0;
-
-    for (int j = 0; j < k; ++j)
-    {
-        const double z = rhsActive[j];
-        if (z == 0.0)
-            continue;
-
-        batchCols[batch] = impedanceByColumn + active[j] * m;
-        batchZ[batch] = z;
-
-        if (++batch == 4)
-        {
-            const double* const CELINE_RESTRICT c0 = batchCols[0];
-            const double* const CELINE_RESTRICT c1 = batchCols[1];
-            const double* const CELINE_RESTRICT c2 = batchCols[2];
-            const double* const CELINE_RESTRICT c3 = batchCols[3];
-            const double z0 = batchZ[0], z1 = batchZ[1], z2 = batchZ[2], z3 = batchZ[3];
-
-            for (int p = 0; p < m; ++p)
-            {
-                double s = step[p];
-                s -= c0[p] * z0;
-                s -= c1[p] * z1;
-                s -= c2[p] * z2;
-                s -= c3[p] * z3;
-                step[p] = s;
-            }
-
-            batch = 0;
         }
     }
 
-    for (int b = 0; b < batch; ++b)
-    {
-        const double* const CELINE_RESTRICT col = batchCols[b];
-        const double z = batchZ[b];
-        for (int p = 0; p < m; ++p)
-            step[p] -= col[p] * z;
-    }
-
+    applyReducedNewtonBackSubstitute(k);
     return 1;
 }
 
@@ -1305,18 +1350,19 @@ void Circuit::computePortResidual() noexcept
     }
 }
 
-bool Circuit::solveNewtonStep() noexcept
+bool Circuit::solveNewtonStep(bool tryReuseFactorisation) noexcept
 {
     CELINE_ENGINE_PROFILE_SCOPE(StepSolve);
 
     // Solve J step = residual: through the current rows that matter when few
     // enough do, otherwise through the whole of J. Either way it is Newton's
     // step to the same root.
-    const int reduced = reduceNewtonStep ? solveReducedNewtonStep() : 0;
+    const int reduced = reduceNewtonStep ? solveReducedNewtonStep(tryReuseFactorisation) : 0;
 
     if (reduced != 0)
         return reduced > 0;
 
+    cachedActiveValid = false;
     return solveFullNewtonStep();
 }
 
@@ -1439,6 +1485,14 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
     // no key either, so it runs exactly the loop it ran before there was one.
     const bool cacheable = reuseLinearisation && linearisationIsPure;
 
+    // Inter- and intra-sample Shamanskii polishing: reuse the cached LU factorisation
+    // of S = I + D_a K_a while port voltages remain within 25 mV of the point where S
+    // was factorised. On sharp semiconductor junctions that stays inside Vt, and on
+    // valves it carries across polishing steps and into the next sample's first step.
+    constexpr double maxFactorDrift = 0.025;
+    int reuseStreak = 0;
+    double prevStepMax = 1.0e30;
+
     while (iteration < maxIterations)
     {
         ++iteration;
@@ -1472,18 +1526,6 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
 
         computePortResidual();
 
-        // Converged when the last step was small *and* the circuit's equations
-        // hold here. A small step alone is not enough: the step is the residual
-        // over J = I + K di/dv, and where a conducting junction sits behind a
-        // large impedance K di/dv runs to a million -- a node held only by
-        // small capacitances, the inputs of an op-amp. A step inside tolerance
-        // there left the residual at 6 V (GitHub issue 5, back-to-back Zeners
-        // in op-amp feedback), and the residual is exactly how far the node
-        // voltages written back, z = zLinear - W i, sit from the port voltages
-        // Newton settled on. The capacitors then integrated voltages the
-        // devices never saw, and a diode's stored charge, read from those nodes,
-        // took an exponential of 7 V: 3e26 A, and the next sample blew up.
-        // SPICE checks the device currents for the same reason.
         if (stepWasSmall && ! limited)
         {
             bool residualSmall = true;
@@ -1506,23 +1548,49 @@ bool Circuit::newtonOnPorts(int maxIterations, int& iterations) noexcept
             }
         }
 
-        if (! solveNewtonStep())
+        const bool reuseFactors = cachedActiveValid && ! limited
+                               && reuseStreak < 2 && cachedActiveDrift < maxFactorDrift;
+
+        if (! solveNewtonStep(reuseFactors))
         {
+            cachedActiveValid = false;
             iterations += iteration;
             return false;
         }
 
         stepWasSmall = true;
+        double stepMax = 0.0;
         for (int p = 0; p < m; ++p)
         {
             const double step = residual[p];
+            const double absStep = std::abs(step);
+            if (absStep > stepMax)
+                stepMax = absStep;
+
             const double v = voltage[p] + step;
 
-            if (std::abs(step) > convergenceAbsTolerance + convergenceRelTolerance * std::abs(v))
+            if (absStep > convergenceAbsTolerance + convergenceRelTolerance * std::abs(v))
                 stepWasSmall = false;
 
             voltage[p] = v;
         }
+
+        cachedActiveDrift += stepMax;
+
+        if (reuseFactors)
+        {
+            ++reuseStreak;
+            // If a reused-Jacobian step did not contract rapidly, force a fresh
+            // factorisation on the next iteration.
+            if (iteration > 1 && stepMax >= 0.5 * prevStepMax)
+                cachedActiveValid = false;
+        }
+        else
+        {
+            reuseStreak = 0;
+        }
+
+        prevStepMax = stepMax;
     }
 
     iterations += iteration;
@@ -1656,6 +1724,7 @@ bool Circuit::solveWithDk(double vIn) noexcept
     {
         std::copy(portVoltageStart.begin(), portVoltageStart.end(), portVoltage.begin());
         settleLimiters(portVoltageStart);
+        cachedActiveValid = false;
         return false;
     }
 

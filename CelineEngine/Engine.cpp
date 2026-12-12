@@ -998,6 +998,7 @@ void Circuit::clearState() noexcept
     // Every device memory above has just been moved, so a linearisation cached
     // against the old ones describes a state the circuit is no longer in.
     invalidatePortLinearisation();
+    cachedActiveValid = false;
 
     for (auto& a : idealOpAmps)
         a.current = 0.0;
