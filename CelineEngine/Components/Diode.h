@@ -508,13 +508,13 @@ namespace CircuitComponents
     };
 
     /** Evaluates the diode at junction voltage `v`, returning its current and
-        its small-signal conductance di/dv. */
-    inline void evaluateDiode(const Diode& diode, double v, double& current, double& conductance) noexcept
+        its small-signal conductance di/dv. Returns the forward exponential evaluateJunction() took. */
+    inline double evaluateDiode(const Diode& diode, double v, double& current, double& conductance) noexcept
     {
-        evaluateJunction(v, diode.model.saturationCurrent, diode.scaleVoltage(), current, conductance);
+        const double forward = evaluateJunction(v, diode.model.saturationCurrent, diode.scaleVoltage(), current, conductance);
 
         if (diode.model.breakdownVoltage <= 0.0)
-            return;
+            return forward;
 
         // Reverse breakdown, mirrored: the same exponential run backwards from
         // -Vz. At exactly -Vz the exponent is zero, so this contributes
@@ -524,10 +524,21 @@ namespace CircuitComponents
         // pair clamps at twice the voltage; the current does not scale, since
         // series diodes share one.
         const double vte = diode.breakdownScaleVoltage();
-        const double e = fastOrExactExp(std::min(-(v + diode.breakdownVoltage()) / vte, maxExponent));
+        const double x = -(v + diode.breakdownVoltage()) / vte;
 
-        current -= diode.model.breakdownCurrent * e;
-        conductance += diode.model.breakdownCurrent * e / vte;
+        if (x <= maxExponent)
+        {
+            const double e = fastOrExactExp(x);
+            current -= diode.model.breakdownCurrent * e;
+            conductance += diode.model.breakdownCurrent * e / vte;
+        }
+        else
+        {
+            const double eMax = fastOrExactExp(maxExponent);
+            current -= diode.model.breakdownCurrent * eMax * (1.0 + (x - maxExponent));
+            conductance += diode.model.breakdownCurrent * eMax / vte;
+        }
+        return forward;
     }
 
     //==========================================================================
@@ -588,29 +599,66 @@ namespace CircuitComponents
         forward Shockley current alone, without the breakdown or gmin terms. */
     inline double chargeCurrent(const Diode& diode, double v) noexcept
     {
-        const double e = fastOrExactExp(std::min(v / diode.scaleVoltage(), maxExponent));
-        return diode.model.saturationCurrent * (e - 1.0);
+        const double x = v / diode.scaleVoltage();
+        if (x <= maxExponent)
+        {
+            const double e = fastOrExactExp(x);
+            return diode.model.saturationCurrent * (e - 1.0);
+        }
+
+        const double eMax = fastOrExactExp(maxExponent);
+        return diode.model.saturationCurrent * (eMax * (1.0 + (x - maxExponent)) - 1.0);
     }
 
     inline void linearise(const Diode& diode, const double* v, DeviceLinearisation& out) noexcept
     {
-        evaluateDiode(diode, v[0], out.current[0], out.jacobian[0]);
+        const double vte = diode.scaleVoltage();
+        const double x = v[0] / vte;
+        double e = 0.0;
+        double fwdCurrent = 0.0;
 
-        if (diode.transitScale <= 0.0)
-            return;
+        if (x <= maxExponent)
+        {
+            e = fastOrExactExp(x);
+            fwdCurrent = diode.model.saturationCurrent * (e - 1.0);
+        }
+        else
+        {
+            e = fastOrExactExp(maxExponent);
+            fwdCurrent = diode.model.saturationCurrent * (e * (1.0 + (x - maxExponent)) - 1.0);
+        }
 
-        // Stored charge q = TT * i, differentiated backward-Euler:
-        // dq/dt = (TT/dt) * (i - iPrevious). Backward rather than trapezoidal
-        // because TT is shorter than a sample at any audio rate -- the charge
-        // relaxes within one step, and the trapezoidal rule rings on a time
-        // constant it cannot resolve where backward Euler just settles.
-        //
-        // The derivative is the junction's own conductance scaled up, so the
-        // Jacobian keeps its sign and Newton sees an ordinary, stiffer diode.
-        const double e = fastOrExactExp(std::min(v[0] / diode.scaleVoltage(), maxExponent));
-        const double current = diode.model.saturationCurrent * (e - 1.0);
+        double current = fwdCurrent + gmin * v[0];
+        double conductance = diode.model.saturationCurrent * e / vte + gmin;
 
-        out.current[0] += diode.transitScale * (current - diode.chargeCurrentPrevious);
-        out.jacobian[0] += diode.transitScale * diode.model.saturationCurrent * e / diode.scaleVoltage();
+        if (diode.model.breakdownVoltage > 0.0)
+        {
+            const double bvte = diode.breakdownScaleVoltage();
+            const double bx = -(v[0] + diode.breakdownVoltage()) / bvte;
+
+            if (bx <= maxExponent)
+            {
+                const double eb = fastOrExactExp(bx);
+                current -= diode.model.breakdownCurrent * eb;
+                conductance += diode.model.breakdownCurrent * eb / bvte;
+            }
+            else
+            {
+                const double ebMax = fastOrExactExp(maxExponent);
+                current -= diode.model.breakdownCurrent * ebMax * (1.0 + (bx - maxExponent));
+                conductance += diode.model.breakdownCurrent * ebMax / bvte;
+            }
+        }
+
+        if (diode.transitScale > 0.0)
+        {
+            // Stored charge q = TT * i, differentiated backward-Euler:
+            // dq/dt = (TT/dt) * (i - iPrevious).
+            current += diode.transitScale * (fwdCurrent - diode.chargeCurrentPrevious);
+            conductance += diode.transitScale * diode.model.saturationCurrent * e / vte;
+        }
+
+        out.current[0] = current;
+        out.jacobian[0] = conductance;
     }
 } // namespace CircuitComponents

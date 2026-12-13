@@ -399,6 +399,19 @@ class Circuit
     /** Clears all reactive state and re-solves the DC operating point. */
     void reset();
 
+    /** Real-time-safe reset to the cached DC operating point solved during prepare().
+        Restores capacitor/inductor/port state in O(N) without running Newton or
+        allocating. Falls back to clearState() if no operating point has been cached. */
+    void resetToOperatingPoint() noexcept;
+
+    /** Per-instance fast-math setting. Overrides the process-wide FastMath flag while
+        this circuit solves or processes samples, so multiple instances stay isolated. */
+    void setFastMath(bool shouldUseFastMath) noexcept
+    {
+        fastMathMode = shouldUseFastMath ? 1 : 0;
+        invalidatePortLinearisation();
+    }
+
     //==========================================================================
     // Per-sample processing
     //==========================================================================
@@ -478,6 +491,17 @@ class Circuit
         to the full step it replaces.
     */
     void setReducedNewtonStep(bool shouldReduce) noexcept { reduceNewtonStep = shouldReduce; }
+
+    /** Whether a sample's first Newton iteration may reuse the device
+        linearisation the previous sample ended on, when it starts from the
+        same port voltages (see "Linearisation cache" below). It is the
+        evaluation it replaces, to the bit. Always on in the plugin; the switch
+        is here so that a test can hold it to that. */
+    void setLinearisationCache(bool shouldReuse) noexcept
+    {
+        reuseLinearisation = shouldReuse;
+        invalidatePortLinearisation();
+    }
 
     /** The current rows the reduced steps kept, summed over the last processed
         sample; zero when every step took the full one. */
@@ -837,8 +861,9 @@ class Circuit
 
     /** Replaces portResidual with Newton's step, J step = residual: reduced when
         few enough rows matter, the full m x m otherwise. False when the system is
-        singular. */
-    bool solveNewtonStep() noexcept;
+        singular. When `tryReuseFactorisation` is true, reuses the cached reduced
+        LU factorisation from the previous iteration (Shamanskii polishing) if valid. */
+    bool solveNewtonStep(bool tryReuseFactorisation = false) noexcept;
 
     /** The full step: builds J = I + K di/dv and solves it. False when singular. */
     bool solveFullNewtonStep() noexcept;
@@ -847,7 +872,10 @@ class Circuit
         step replaces portResidual. 1 when it was taken, 0 when so many rows
         matter that the full step is cheaper, -1 when the system is singular.
         See setReducedNewtonStep(). */
-    int solveReducedNewtonStep() noexcept;
+    int solveReducedNewtonStep(bool tryReuseFactorisation = false) noexcept;
+
+    /** Applies step = r - K_a z into portResidual (four columns at a time). */
+    void applyReducedNewtonBackSubstitute(int k) noexcept;
 
     /** The full-matrix Newton, stamping devices into the whole n x n system and
         re-factorising each iteration. Slower than DK and only used for the
@@ -971,6 +999,36 @@ class Circuit
     std::vector<double> linearSolution;    // z with the nonlinear devices removed
     CelineEngine::DenseSolver portSolver; // the m x m Newton system
 
+    //==========================================================================
+    // Linearisation cache
+    //
+    // A sample's first Newton iteration starts from the port voltages the last
+    // sample converged at, and a sample only converges at a point its limiters
+    // left untouched -- `! limited` is half the exit test -- so the devices were
+    // last linearised at exactly that vector, and the limiters, whose memory
+    // already holds it, have nothing to do there. newtonOnPorts() keeps the
+    // voltages it last linearised at, and when an iteration starts from the
+    // same bits it reuses portCurrent and portJacobian instead of evaluating
+    // every device again.
+    //
+    // Sound only while every device's linearise() is a pure function of its
+    // port voltages and of what invalidatePortLinearisation() is called for:
+    // a device's model (setDiodeModel(), setTransistorModel(), a rebuild), its
+    // limiter memory (any limiter pass, clearState()) and a slow diode's stored
+    // charge (updateReactiveState(), the bias solve). A MOSFET's is not -- it
+    // warm-starts from its last evaluation -- so a circuit with one never
+    // reuses (linearisationIsPure). A reuse replays exactly what evaluating
+    // again would give, so the audio is the same to the bit; "Reusing the last
+    // sample's linearisation changes nothing, to the bit" holds that.
+    //==========================================================================
+    std::vector<double> portLinearisedVoltage; // where portCurrent and portJacobian were evaluated
+    bool portLinearisedFastMath = false;       // FastMath::isEnabled() when the cache was populated
+    bool portLinearisationValid = false;
+    bool linearisationIsPure = false; // no MOSFETs; fixed at buildPortList()
+    bool reuseLinearisation = true;   // see setLinearisationCache()
+
+    void invalidatePortLinearisation() noexcept { portLinearisationValid = false; }
+
     /** Scratch for the full-matrix Newton. It gets its own solver so that
         stamping devices into a copy of the system never disturbs `solver`, which
         holds the factorised linear matrix that DK and the linear fast path both
@@ -983,8 +1041,19 @@ class Circuit
     std::vector<int> activeRows;                // the current rows a reduced step keeps
     std::vector<double> activeSystem;           // I + D_a K_a, k x k
     std::vector<double> activeRhs;              // D_a r, then the solution
+    std::vector<double> activeImpedanceScratch; // gathered K_a rows for one device block (maxPortsPerDevice * m)
     std::vector<double> portImpedanceColumnMax; // the largest |K| down each column
     int lastActiveRowCount = 0;
+
+    // Cached LU factorisation of S = I + D_a K_a for Shamanskii polishing steps on
+    // large reduced systems (k >= shamanskiiMinK), avoiding O(k^3) re-factorisation
+    // while port voltages stay close to the point where S was factorised.
+    static constexpr int shamanskiiMinK = 8;
+    CelineEngine::DenseSolver activeSolver;
+    std::vector<double> cachedActiveJacobian; // saved active rows of D for D_a r on reused steps
+    int cachedActiveK = 0;
+    bool cachedActiveValid = false;
+    double cachedActiveDrift = 0.0; // cumulative max |dv| since activeSolver was factorised
 
     SolverStrategy requestedStrategy = SolverStrategy::Auto;
     SolverStrategy activeStrategy = SolverStrategy::DiscreteK;
@@ -996,4 +1065,19 @@ class Circuit
     int nonConvergenceCount = 0;
     int heldInARow = 0; // samples held since the last one that converged; see heldRetryInterval
     int reversedCapacitorCount = 0;
+
+    // Per-instance FastMath override: -1 = inherit global FastMath::isEnabled(), 0 = exact, 1 = fast.
+    int fastMathMode = -1;
+
+    // Cached DC operating point snapshot (sized in prepare(), populated by solveOperatingPoint())
+    // so resetToOperatingPoint() can restore resting bias in O(N) on the audio thread.
+    bool dcOperatingPointValid = false;
+    std::vector<double> dcNodeVoltage;
+    std::vector<double> dcPortVoltage;
+    std::vector<double> dcCapVoltage;
+    std::vector<double> dcInductorCurrent;
+    std::vector<double> dcDiodeChargeCurrent;
+
+    void captureOperatingPointSnapshot() noexcept;
+    void restoreOperatingPointSnapshot() noexcept;
 };

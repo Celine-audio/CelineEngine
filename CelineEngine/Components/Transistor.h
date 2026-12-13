@@ -747,7 +747,37 @@ namespace CircuitComponents
             iteration. */
         double vCritBe = 0.0;
         double vCritBc = 0.0;
+
+        /** Model constants precomputed by deriveConstants() so linearise()
+            doesn't repeat seven divisions on every Newton iteration. */
+        double vteF = 0.0;
+        double vteR = 0.0;
+        double isOverBf = 0.0;
+        double isOverBr = 0.0;
+        double isOverBfVteF = 0.0;
+        double isOverBrVteR = 0.0;
+        double isOverVteF = 0.0;
+        double isOverVteR = 0.0;
+        double invVaf = 0.0;
+        double vteE = 0.0;
+        double vteC = 0.0;
     };
+
+    inline void deriveConstants(Bjt& t) noexcept
+    {
+        const auto& model = t.model;
+        t.vteF = model.forwardScaleVoltage();
+        t.vteR = model.reverseScaleVoltage();
+        t.isOverBf = model.saturationCurrent / model.forwardBeta;
+        t.isOverBr = model.saturationCurrent / model.reverseBeta;
+        t.isOverBfVteF = model.saturationCurrent / (model.forwardBeta * t.vteF);
+        t.isOverBrVteR = model.saturationCurrent / (model.reverseBeta * t.vteR);
+        t.isOverVteF = model.saturationCurrent / t.vteF;
+        t.isOverVteR = model.saturationCurrent / t.vteR;
+        t.invVaf = model.forwardEarlyVoltage > 0.0 ? 1.0 / model.forwardEarlyVoltage : 0.0;
+        t.vteE = model.baseEmitterLeakageEmission * model.thermalVoltage;
+        t.vteC = model.baseCollectorLeakageEmission * model.thermalVoltage;
+    }
 
     //==========================================================================
     // Port interface -- see Ports.h.
@@ -801,8 +831,8 @@ namespace CircuitComponents
         const double vBe = p * v[0];
         const double vBc = p * v[1];
 
-        const double vteF = model.forwardScaleVoltage();
-        const double vteR = model.reverseScaleVoltage();
+        const double vteF = t.vteF;
+        const double vteR = t.vteR;
         const double is = model.saturationCurrent;
 
         const double ef = fastOrExactExp(std::min(vBe / vteF, maxExponent));
@@ -810,8 +840,8 @@ namespace CircuitComponents
 
         // The two junction currents -- what leaks out of the base -- and the
         // transport current, which is the part that actually makes it across.
-        double iBe = (is / model.forwardBeta) * (ef - 1.0) + gmin * vBe;
-        double iBc = (is / model.reverseBeta) * (er - 1.0) + gmin * vBc;
+        double iBe = t.isOverBf * (ef - 1.0) + gmin * vBe;
+        double iBc = t.isOverBr * (er - 1.0) + gmin * vBc;
 
         // Early effect: the collector voltage modulates the base width, and
         // with it the transport current. Gummel-Poon's q1 = 1 / (1 - vBc/VAF)
@@ -833,13 +863,13 @@ namespace CircuitComponents
         {
             const double raw = 1.0 - vBc / model.forwardEarlyVoltage;
             earlyScale = std::max(raw, 1.0e-3);
-            earlySlope = raw > 1.0e-3 ? 1.0 / model.forwardEarlyVoltage : 0.0;
+            earlySlope = raw > 1.0e-3 ? t.invVaf : 0.0;
         }
 
-        double gBe = (is / (model.forwardBeta * vteF)) * ef + gmin;
-        double gBc = (is / (model.reverseBeta * vteR)) * er + gmin;
-        const double gIf = (is / vteF) * ef;  //  d(transport)/d(vBe)
-        const double gIr = (is / vteR) * er;  // -d(transport)/d(vBc)
+        double gBe = t.isOverBfVteF * ef + gmin;
+        double gBc = t.isOverBrVteR * er + gmin;
+        const double gIf = t.isOverVteF * ef; //  d(transport)/d(vBe)
+        const double gIr = t.isOverVteR * er; // -d(transport)/d(vBc)
 
         // The scaled transport current's two slopes, shared by the Jacobian
         // below: d(iCt)/d(vBe) and -d(iCt)/d(vBc).
@@ -870,7 +900,7 @@ namespace CircuitComponents
         // than sitting flat at BF.
         if (model.baseEmitterLeakage > 0.0)
         {
-            const double vteE = model.baseEmitterLeakageEmission * model.thermalVoltage;
+            const double vteE = t.vteE;
             const double e = fastOrExactExp(std::min(vBe / vteE, maxExponent));
 
             iBe += model.baseEmitterLeakage * (e - 1.0);
@@ -879,7 +909,7 @@ namespace CircuitComponents
 
         if (model.baseCollectorLeakage > 0.0)
         {
-            const double vteC = model.baseCollectorLeakageEmission * model.thermalVoltage;
+            const double vteC = t.vteC;
             const double e = fastOrExactExp(std::min(vBc / vteC, maxExponent));
 
             iBc += model.baseCollectorLeakage * (e - 1.0);

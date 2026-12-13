@@ -41,7 +41,6 @@ namespace CircuitComponents
         double threshold = -0.7;   // Vto, volts -- negative for N-channel
         double beta = 1.2e-3;      // transconductance parameter, A/V^2
         double lambda = 0.02;      // channel-length modulation, 1/V
-        double gatePerveance = 0.0; // filled in by the presets; see below
 
         /** Saturation current of the gate junctions, for when the gate is
             driven positive and starts conducting. Same Shockley form as a
@@ -350,11 +349,8 @@ namespace CircuitComponents
         // give a current of zero and a slope of 2*beta*overdrive, so Newton sees
         // no kink where the signal spends most of its time.
         //
-        // Note this does not make the two ends interchangeable in every respect:
-        // the gate junction above is modelled against the source only, so a
-        // reverse-biased channel with a forward-biased *gate-drain* junction is
-        // still an approximation. That is the pre-existing simplification noted
-        // in LIMITATIONS.md, not something this changes.
+        // Both gate-source and gate-drain junctions are evaluated above, matching
+        // SPICE's symmetric JFET model.
         double channelCurrent = 0.0;
         double dIdVgs = 0.0;
         double dIdVds = 0.0;

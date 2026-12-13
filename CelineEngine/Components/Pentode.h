@@ -350,7 +350,34 @@ namespace CircuitComponents
         double vGridLast = 0.0;
         double vScreenLast = 0.0;
         double vPlateLast = 0.0;
+
+        /** 1/MU, 1/KP, 1/KG1, 1/KG2, 1/KVB and 1/VA (zero when VA is off): the
+            constants the plate law divides by, taken once when the model is set
+            -- by deriveConstants(), which Circuit::addPentode() calls -- rather
+            than on every Newton iteration. The same divisions on the same
+            operands, so the same quotients. Like a diode's vCrit they
+            follow the model only through that call: a Pentode built by hand
+            needs it too. */
+        double invMu = 0.0;
+        double invKp = 0.0;
+        double invKg1 = 0.0;
+        double invKg2 = 0.0;
+        double invKvb = 0.0;
+        double invPlateSlopeVoltage = 0.0;
     };
+
+    /** Takes the reciprocals linearise() reads from the pentode's model. Call
+        whenever the model is set. */
+    inline void deriveConstants(Pentode& p) noexcept
+    {
+        const auto& model = p.model;
+        p.invMu = 1.0 / model.mu;
+        p.invKp = 1.0 / model.kp;
+        p.invKg1 = 1.0 / model.kg1;
+        p.invKg2 = 1.0 / model.kg2;
+        p.invKvb = 1.0 / model.kvb;
+        p.invPlateSlopeVoltage = model.plateSlopeVoltage > 0.0 ? 1.0 / model.plateSlopeVoltage : 0.0;
+    }
 
     //==========================================================================
     // Port interface -- see Ports.h.
@@ -406,53 +433,32 @@ namespace CircuitComponents
         const double vScreen = v[1];
         const double vPlate = v[2];
 
-        constexpr int n = 3;
-        for (int i = 0; i < n * n; ++i)
-            out.jacobian[i] = 0.0;
-
         // Control-grid conduction, as for a triode.
         evaluateSpaceCharge(vGrid, model.gridPerveance, out.current[0], out.jacobian[0]);
+        out.jacobian[1] = 0.0;
+        out.jacobian[2] = 0.0;
 
-        // The screen does the accelerating, so it appears where a triode's plate
-        // would. At or below the cathode it pulls nothing across and the valve
-        // is off.
-        //
-        // This gate used to sit at 1 V, which cut the model off while it was
-        // still plainly conducting: an EL34 at Ug1 = 0 and Ua = 250 draws
-        // 0.18 mA with its screen at 1 V, and the gate stepped that to zero.
-        // Newton meets that step during the operating-point solve, which starts
-        // with every node at zero and walks the screen up through it.
-        //
-        // Below the gate the model is genuinely continuous for Ug1 <= 0 -- which
-        // is every valve in normal operation -- because E1 carries a leading
-        // factor of Vg2 and goes to zero with it. It is *not* continuous for a
-        // positive grid: there E1 tends to Ug1 rather than to zero, so a step
-        // survives wherever the gate is put. Reaching that needs the grid above
-        // the cathode while the screen is at it, which is a valve being
-        // destroyed rather than played.
-        //
-        // A hair above zero rather than at it, and that hair is load-bearing:
-        // `vGrid / vScreen` overflows to infinity for a subnormal screen
-        // voltage, and the infinity * 0 that then lands in E1 below is a NaN
-        // rather than a current.
         constexpr double screenFloor = 1.0e-6;
 
         if (vScreen <= screenFloor)
         {
             out.current[1] = gmin * vScreen;
             out.current[2] = gmin * vPlate;
+            out.jacobian[3] = 0.0;
             out.jacobian[4] = gmin;
+            out.jacobian[5] = 0.0;
+            out.jacobian[6] = 0.0;
+            out.jacobian[7] = 0.0;
             out.jacobian[8] = gmin;
             return;
         }
 
-        // Reciprocals taken once and multiplied in rather than divided per
-        // use, as in Triode.h: the model has ten divisions in it and a divide is
-        // a dozen cycles that cannot overlap with itself. Same quotients, to
-        // within one rounding.
+        // The model's reciprocals come from deriveConstants(); the screen's is
+        // taken here, once, and multiplied in, as in Triode.h: a divide is a
+        // dozen cycles that cannot overlap with itself.
         const double invScreen = 1.0 / vScreen;
-        const double invKp = 1.0 / model.kp;
-        const double a = 1.0 / model.mu + vGrid * invScreen;
+        const double invKp = p.invKp;
+        const double a = p.invMu + vGrid * invScreen;
 
         double s = 0.0;
         double slope = 0.0;
@@ -460,79 +466,69 @@ namespace CircuitComponents
 
         const double e1 = vScreen * invKp * s;
 
-        if (e1 <= 0.0)
+        constexpr double tiny = 1.0e-300;
+        if (e1 <= tiny)
         {
             out.current[1] = gmin * vScreen;
             out.current[2] = gmin * vPlate;
+            out.jacobian[3] = 0.0;
             out.jacobian[4] = gmin;
+            out.jacobian[5] = 0.0;
+            out.jacobian[6] = 0.0;
+            out.jacobian[7] = 0.0;
             out.jacobian[8] = gmin;
             return;
         }
 
         // As in Triode.h: e1^(ex-1) = e1^ex / e1, with e1 strictly positive.
         const double shape = fastOrExactPow(e1, model.ex);
-        const double invKg2 = 1.0 / model.kg2;
-        const double invKg1 = 1.0 / model.kg1;
+        const double invKg2 = p.invKg2;
+        const double invKg1 = p.invKg1;
         const double dShapeDe1 = model.ex * shape / e1;
 
         // dE1 with respect to the two grids.
         const double de1dGrid = slope;
         const double de1dScreen = s * invKp - slope * vGrid * invScreen;
 
-        // The plate's arctangent knee: nearly flat once well past KVB, which is
-        // what makes the plate curves of a pentode look the way they do.
-        //
-        // Floored at zero, because Koren's arctangent is a fit over the region a
-        // pentode is *used* in and says nothing sensible below it. Left alone it
-        // goes negative with the plate, and so does the plate current -- the
-        // valve sourcing current out of its own plate, which is not a thing a
-        // plate can do. It only ever collects electrons; drive it below the
-        // cathode and it simply stops collecting, while the screen carries on.
-        // Measured before this floor, an EL34 with the grid at +5 V reported
-        // -285 mA at Vpk = -100 V.
-        //
-        // Not a corner case. Real output stages undershoot their plates on
-        // inductive kick from the transformer -- which is exactly why some amps
-        // fit flyback diodes across the primary -- so a hard-driven push-pull
-        // stage visits this region every cycle. It is also where Newton wanders
-        // during the operating-point solve, and a large negative current there
-        // drives the iteration away from the root rather than towards it.
-        //
-        // Continuous in value (atan 0 = 0) with a kink in the slope at exactly
-        // Vpk = 0, where the plate current is zero anyway. Screen current is
-        // untouched: it does not depend on the plate, which is the whole point
-        // of a screen grid.
-        const double invKvb = 1.0 / model.kvb;
+        const double twoDShapeGrid = 2.0 * dShapeDe1 * de1dGrid;
+        const double twoDShapeScreen = 2.0 * dShapeDe1 * de1dScreen;
+
+        const double screenCurrent = 2.0 * shape * invKg2;
+        out.current[1] = screenCurrent + gmin * vScreen;
+
+        // Screen current row. It genuinely doesn't depend on the plate.
+        out.jacobian[3] = twoDShapeGrid * invKg2;
+        out.jacobian[4] = twoDShapeScreen * invKg2 + gmin;
+        out.jacobian[5] = 0.0;
+
+        if (vPlate <= 0.0)
+        {
+            out.current[2] = gmin * vPlate;
+            out.jacobian[6] = 0.0;
+            out.jacobian[7] = 0.0;
+            out.jacobian[8] = gmin;
+            return;
+        }
+
+        const double invKvb = p.invKvb;
         const double kneeRatio = vPlate * invKvb;
-        const double arctangent = kneeRatio > 0.0 ? std::atan(kneeRatio) : 0.0;
-        const double dArctangent = kneeRatio > 0.0
-                                     ? invKvb / (1.0 + kneeRatio * kneeRatio)
-                                     : 0.0;
+        const double arctangent = std::atan(kneeRatio);
+        const double dArctangent = invKvb / (1.0 + kneeRatio * kneeRatio);
 
         // The plate slope, on the same side of zero as the knee: below the
         // cathode there is no current for it to scale.
-        const double slopeGain = model.plateSlopeVoltage > 0.0 && vPlate > 0.0
-                                   ? 1.0 / model.plateSlopeVoltage
-                                   : 0.0;
+        const double slopeGain = model.plateSlopeVoltage > 0.0 ? p.invPlateSlopeVoltage : 0.0;
         const double plateSlope = 1.0 + slopeGain * vPlate;
 
         const double knee = arctangent * plateSlope;
         const double dKneeDPlate = dArctangent * plateSlope + arctangent * slopeGain;
 
-        const double screenCurrent = 2.0 * shape * invKg2;
         const double plateCurrent = 2.0 * shape * knee * invKg1;
-
-        out.current[1] = screenCurrent + gmin * vScreen;
         out.current[2] = plateCurrent + gmin * vPlate;
 
-        // Screen current row. It genuinely doesn't depend on the plate.
-        out.jacobian[3] = 2.0 * dShapeDe1 * de1dGrid * invKg2;
-        out.jacobian[4] = 2.0 * dShapeDe1 * de1dScreen * invKg2 + gmin;
-        out.jacobian[5] = 0.0;
-
         // Plate current row.
-        out.jacobian[6] = 2.0 * dShapeDe1 * de1dGrid * knee * invKg1;
-        out.jacobian[7] = 2.0 * dShapeDe1 * de1dScreen * knee * invKg1;
+        out.jacobian[6] = twoDShapeGrid * knee * invKg1;
+        out.jacobian[7] = twoDShapeScreen * knee * invKg1;
         out.jacobian[8] = 2.0 * shape * dKneeDPlate * invKg1 + gmin;
     }
 } // namespace CircuitComponents

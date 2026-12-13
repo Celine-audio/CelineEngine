@@ -307,7 +307,21 @@ namespace CircuitComponents
 
         double vGridLast = 0.0;
         double vPlateLast = 0.0;
+
+        /** Reciprocals of model constants, precomputed by deriveConstants() so
+            linearise() multiplies instead of dividing on every Newton iteration. */
+        double invMu = 0.0;
+        double invKp = 0.0;
+        double invKg1 = 0.0;
     };
+
+    inline void deriveConstants(Triode& t) noexcept
+    {
+        const auto& model = t.model;
+        t.invMu = 1.0 / model.mu;
+        t.invKp = 1.0 / model.kp;
+        t.invKg1 = 1.0 / model.kg1;
+    }
 
     //==========================================================================
     // Port interface -- see Ports.h.
@@ -453,18 +467,20 @@ namespace CircuitComponents
         // to the last bit or within one rounding of it.
         const double root = std::sqrt(model.kvb + vPlate * vPlate);
         const double invRoot = 1.0 / root;
-        const double a = 1.0 / model.mu + vGrid * invRoot;
+        const double a = t.invMu + vGrid * invRoot;
 
         double s = 0.0;
         double slope = 0.0;
         softplusWithSlope(model.kp * a, s, slope);
 
-        const double invKp = 1.0 / model.kp;
+        const double invKp = t.invKp;
         const double e1 = vPlate * invKp * s;
 
-        // Below cutoff the fitted curve goes negative, where a fractional power
-        // isn't defined. The valve is simply off there.
-        if (e1 <= 0.0)
+        // Below cutoff (or deep subnormal underflow) the fitted curve goes
+        // negative or underflows pow(e1, ex) to 0 while invKg1 / e1 overflows
+        // to +inf (0 * inf = NaN). The valve is off there.
+        constexpr double tiny = 1.0e-300;
+        if (e1 <= tiny)
         {
             out.current[1] = gmin * vPlate;
             out.jacobian[2] = 0.0;
@@ -475,7 +491,7 @@ namespace CircuitComponents
         // e1^(ex-1) is just e1^ex / e1, and e1 is strictly positive here, so the
         // derivative comes free off the same pow(). Worth the line: pow with a
         // fractional exponent is the second most expensive call in the model.
-        const double invKg1 = 1.0 / model.kg1;
+        const double invKg1 = t.invKg1;
         const double powered = fastOrExactPow(e1, model.ex);
         const double current = 2.0 * powered * invKg1;
         const double dCurrentDe1 = 2.0 * model.ex * powered * (invKg1 / e1);

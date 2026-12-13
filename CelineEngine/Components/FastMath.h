@@ -6,6 +6,8 @@
 #include <cstring>
 #include <limits>
 
+#include "Finite.h"
+
 //==============================================================================
 /**
     Approximations of the three library functions this engine actually spends
@@ -33,27 +35,54 @@ namespace CircuitComponents
 {
     namespace FastMath
     {
-        /** Process-wide. Set through setEnabled() rather than written directly. */
+        /** Process-wide default. Set through setEnabled() rather than written directly. */
         inline std::atomic<bool> enabled{false};
+
+        /** Per-thread override set by ScopedOverride while a Circuit runs; negative
+            means no override (fall back to the process-wide default). */
+        inline thread_local int threadOverride = -1;
 
         inline void setEnabled(bool shouldUseFastMath) noexcept
         {
             enabled.store(shouldUseFastMath, std::memory_order_relaxed);
         }
 
-        inline bool isEnabled() noexcept { return enabled.load(std::memory_order_relaxed); }
+        inline bool isEnabled() noexcept
+        {
+            const int local = threadOverride;
+            return local >= 0 ? (local != 0) : enabled.load(std::memory_order_relaxed);
+        }
+
+        /** Temporarily overrides FastMath on the calling thread for a single Circuit
+            evaluation, so independent plugin instances do not clobber each other. */
+        struct ScopedOverride
+        {
+            int previous;
+
+            explicit ScopedOverride(int mode) noexcept
+                : previous(threadOverride)
+            {
+                if (mode >= 0)
+                    threadOverride = mode;
+            }
+
+            ~ScopedOverride() noexcept { threadOverride = previous; }
+
+            ScopedOverride(const ScopedOverride&) = delete;
+            ScopedOverride& operator=(const ScopedOverride&) = delete;
+        };
 
         //======================================================================
         /** exp(x), by splitting into a power of two and a polynomial.
 
             x*log2(e) splits into an integer k and a fraction f in [-0.5, 0.5].
             2^k is assembled by writing the exponent field directly, and 2^f is
-            a seventh-order Taylor series in f -- whose next term is bounded by
-            2e-9 over that interval, so that is the error. */
+            an eighth-order Taylor series in f -- whose next term is bounded by
+            2e-10 over that interval, so that is the error. */
         inline double fastExp(double x) noexcept
         {
-            if (x > 709.0)
-                return std::numeric_limits<double>::infinity();
+            if (! (x <= 709.0))
+                return Finite::isNaN(x) ? x : Finite::infinity;
 
             if (x < -708.0)
                 return 0.0;
@@ -95,18 +124,18 @@ namespace CircuitComponents
         inline double fastLog(double x) noexcept
         {
             if (! (x > 0.0))
-                return x == 0.0 ? -std::numeric_limits<double>::infinity()
-                                : std::numeric_limits<double>::quiet_NaN();
+                return x == 0.0 ? -Finite::infinity : Finite::quietNaN;
 
             uint64_t bits;
             std::memcpy(&bits, &x, sizeof(bits));
 
             auto exponent = static_cast<int>((bits >> 52) & 0x7FFULL) - 1023;
 
-            // Subnormals have no exponent to pull out; they never arise here,
-            // but falling back keeps the function total.
+            // Subnormals have no exponent to pull out; infinities have exponent 1024.
             if (exponent == -1023)
                 return std::log(x);
+            if (exponent == 1024)
+                return x;
 
             bits = (bits & 0x000FFFFFFFFFFFFFULL) | (1023ULL << 52);
             double mantissa;
@@ -146,8 +175,8 @@ namespace CircuitComponents
             exponent between 1.3 and 1.5. */
         inline double fastPow(double x, double y) noexcept
         {
-            if (x <= 0.0)
-                return 0.0;
+            if (! (x > 0.0))
+                return x <= 0.0 ? 0.0 : x;
 
             return fastExp(y * fastLog(x));
         }

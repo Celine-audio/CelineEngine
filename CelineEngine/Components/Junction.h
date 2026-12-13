@@ -38,20 +38,35 @@ namespace CircuitComponents
     /**
         Evaluates a p-n junction at voltage `v`, returning its current and its
         small-signal conductance di/dv -- the two numbers Newton needs.
+        Returns the exponential it evaluated, for a caller that needs it again at the same voltage.
 
         @param saturationCurrent  Is, the scale of the exponential
         @param scaleVoltage       N*Vt, how many volts an e-fold of current costs
     */
-    inline void evaluateJunction(double v,
-                                 double saturationCurrent,
-                                 double scaleVoltage,
-                                 double& current,
-                                 double& conductance) noexcept
+    inline double evaluateJunction(double v,
+                                   double saturationCurrent,
+                                   double scaleVoltage,
+                                   double& current,
+                                   double& conductance) noexcept
     {
-        const double e = fastOrExactExp(std::min(v / scaleVoltage, maxExponent));
+        const double x = v / scaleVoltage;
 
-        current = saturationCurrent * (e - 1.0) + gmin * v;
-        conductance = saturationCurrent * e / scaleVoltage + gmin;
+        if (x <= maxExponent)
+        {
+            const double e = fastOrExactExp(x);
+
+            current = saturationCurrent * (e - 1.0) + gmin * v;
+            conductance = saturationCurrent * e / scaleVoltage + gmin;
+
+            return e;
+        }
+
+        // C1 linear continuation past maxExponent so current and conductance
+        // remain exact derivatives of one another if Newton ever wanders there.
+        const double eMax = fastOrExactExp(maxExponent);
+        current = saturationCurrent * (eMax * (1.0 + (x - maxExponent)) - 1.0) + gmin * v;
+        conductance = saturationCurrent * eMax / scaleVoltage + gmin;
+        return eMax;
     }
 
     /**
@@ -83,7 +98,7 @@ namespace CircuitComponents
     */
     inline double limitJunctionVoltage(double vNew, double vOld, double vte, double vCrit) noexcept
     {
-        if (vNew > vCrit && std::abs(vNew - vOld) > 2.0 * vte)
+        if (vNew > std::max(vCrit, 0.0) && std::abs(vNew - vOld) > 2.0 * vte)
         {
             if (vOld > 0.0)
             {
@@ -92,7 +107,7 @@ namespace CircuitComponents
             }
             else
             {
-                // vNew > vCrit > 0 here, so the logarithm is always well defined.
+                // vNew > max(vCrit, 0) > 0 here, so the logarithm is always well defined.
                 vNew = vte * fastOrExactLog(vNew / vte);
             }
         }

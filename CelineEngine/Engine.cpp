@@ -419,6 +419,7 @@ Circuit::OpAmp Circuit::addOpAmp(const juce::String& name,
         pair.transconductance = model.inputTransconductance();
         pair.tailCurrent = model.tailCurrent();
         pair.degeneration = model.inputDegeneration;
+        CircuitComponents::deriveConstants(pair);
         differentialPairs.push_back(pair);
         amp.inputPair = static_cast<ComponentId>(differentialPairs.size() - 1);
     }
@@ -575,12 +576,18 @@ Circuit::PowerAmp Circuit::addPowerAmp(const juce::String& name,
     amp.poleCapacitor = addCapacitor(gainNode, mid, model.poleCapacitance());
 
     // Clamps short of each rail, a diode drop further in -- as the op-amp's.
+    // Bare junction without 1N4148's junction capacitance or transit time, so the
+    // synthetic clamps neither shift the fitted gain pole nor defeat the
+    // linearisation cache on every sample.
     constexpr double clampDiodeDrop = PowerAmpModel::clampDiodeDrop;
     const juce::String highClamp = sharedRail(model.supply - model.headroomHigh - clampDiodeDrop);
     const juce::String lowClamp = sharedRail(model.headroomLow + clampDiodeDrop);
 
-    amp.positiveClamp = addDiode(gainNode, highClamp, DiodeModel::silicon());
-    amp.negativeClamp = addDiode(lowClamp, gainNode, DiodeModel::silicon());
+    DiodeModel clamp = DiodeModel::silicon();
+    clamp.junctionCapacitance = 0.0;
+    clamp.transitTime = 0.0;
+    amp.positiveClamp = addDiode(gainNode, highClamp, clamp);
+    amp.negativeClamp = addDiode(lowClamp, gainNode, clamp);
 
     // The output stage: a buffer with the gain node behind it, which is what
     // a clipping output loses into a speaker.
@@ -638,6 +645,7 @@ Circuit::ComponentId Circuit::addTriode(const juce::String& plate,
     t.grid = getOrCreateNode(grid);
     t.cathode = getOrCreateNode(cathode);
     t.model = model;
+    CircuitComponents::deriveConstants(t);
     triodes.push_back(t);
     const auto id = static_cast<ComponentId>(triodes.size() - 1);
 
@@ -666,6 +674,7 @@ Circuit::ComponentId Circuit::addPentode(const juce::String& plate,
     p.grid = getOrCreateNode(grid);
     p.cathode = getOrCreateNode(cathode);
     p.model = model;
+    CircuitComponents::deriveConstants(p);
     pentodes.push_back(p);
     const auto id = static_cast<ComponentId>(pentodes.size() - 1);
 
@@ -729,14 +738,22 @@ void Circuit::setDiodeModel(ComponentId id, const DiodeModel& model, int seriesC
     // alone. A model that differs in any of the three would be quietly built as
     // some other diode -- a BAT41 swapped in here is a bare Schottky, with no
     // 35 ohms and no ring -- so build that one with addDiode() instead.
+    const int nextSeriesCount = std::max(1, seriesCount);
+    const bool hasTopologyParts = d.model.seriesResistance > 0.0
+                                  || d.model.guardRingSaturationCurrent > 0.0
+                                  || d.model.junctionCapacitance > 0.0;
+    juce::ignoreUnused(hasTopologyParts);
+
     jassert(juce::exactlyEqual(model.seriesResistance, d.model.seriesResistance)
             && juce::exactlyEqual(model.guardRingSaturationCurrent, d.model.guardRingSaturationCurrent)
             && (model.guardRingSaturationCurrent <= 0.0
                 || juce::exactlyEqual(model.guardRingEmission, d.model.guardRingEmission))
-            && juce::exactlyEqual(model.junctionCapacitance, d.model.junctionCapacitance));
+            && juce::exactlyEqual(model.junctionCapacitance, d.model.junctionCapacitance)
+            && (! hasTopologyParts || nextSeriesCount == d.seriesCount));
 
+    const double oldTransitScale = d.transitScale;
     d.model = model;
-    d.seriesCount = std::max(1, seriesCount);
+    d.seriesCount = nextSeriesCount;
     d.vCrit = CircuitComponents::criticalVoltage(d.model.saturationCurrent, d.scaleVoltage());
     // From the stack, like vCrit above and for the same reason: this is what the
     // step limiter damps against, and a knee computed for one junction while the
@@ -746,6 +763,13 @@ void Circuit::setDiodeModel(ComponentId id, const DiodeModel& model, int seriesC
                                                               d.breakdownScaleVoltage())
                          : 0.0;
     d.transitScale = d.model.transitTime / dt;
+
+    if (! juce::exactlyEqual(d.transitScale, oldTransitScale))
+        d.chargeCurrentPrevious = d.transitScale > 0.0 ? CircuitComponents::chargeCurrent(d, d.vLast) : 0.0;
+
+    // A linearisation cached against the old model describes a device that is
+    // no longer there, and nothing about this touches the linear system.
+    invalidatePortLinearisation();
 }
 
 void Circuit::setTransistorModel(ComponentId id, const BjtModel& model)
@@ -767,7 +791,12 @@ void Circuit::setTransistorModel(ComponentId id, const BjtModel& model)
         t.model.darlington = pair;
         t.vCritBe = CircuitComponents::criticalVoltage(model.saturationCurrent, model.forwardScaleVoltage());
         t.vCritBc = CircuitComponents::criticalVoltage(model.saturationCurrent, model.reverseScaleVoltage());
+        CircuitComponents::deriveConstants(t);
     }
+
+    // A linearisation cached against the old model describes a device that is
+    // no longer there, and nothing about this touches the linear system.
+    invalidatePortLinearisation();
 }
 
 //==========================================================================
@@ -857,6 +886,14 @@ void Circuit::prepare(double sampleRate)
     // Collect the nonlinear devices' ports. This sizes everything the DK path
     // needs and is what decides how big the per-sample Newton actually is.
     buildPortList();
+
+    // Pre-size the DC operating point snapshot so captureOperatingPointSnapshot() never allocates.
+    dcOperatingPointValid = false;
+    dcNodeVoltage.assign(numNodes, 0.0);
+    dcPortVoltage.assign(static_cast<size_t>(portCount), 0.0);
+    dcCapVoltage.assign(capacitors.size(), 0.0);
+    dcInductorCurrent.assign(inductors.size(), 0.0);
+    dcDiodeChargeCurrent.assign(diodes.size(), 0.0);
 
     // Pick a strategy. DK replaces an n x n Newton with an m x m one, having
     // paid up front to eliminate everything linear -- so it wins exactly when
@@ -958,6 +995,11 @@ void Circuit::clearState() noexcept
         s.phase = 0.0;
     }
 
+    // Every device memory above has just been moved, so a linearisation cached
+    // against the old ones describes a state the circuit is no longer in.
+    invalidatePortLinearisation();
+    cachedActiveValid = false;
+
     for (auto& a : idealOpAmps)
         a.current = 0.0;
 
@@ -972,10 +1014,71 @@ void Circuit::clearState() noexcept
     heldInARow = 0;
 }
 
+void Circuit::captureOperatingPointSnapshot() noexcept
+{
+    if (dcNodeVoltage.size() != nodeVoltage.size()
+        || dcPortVoltage.size() != portVoltage.size()
+        || dcCapVoltage.size() != capacitors.size()
+        || dcInductorCurrent.size() != inductors.size()
+        || dcDiodeChargeCurrent.size() != diodes.size())
+    {
+        dcOperatingPointValid = false;
+        return;
+    }
+
+    std::copy(nodeVoltage.begin(), nodeVoltage.end(), dcNodeVoltage.begin());
+    std::copy(portVoltage.begin(), portVoltage.end(), dcPortVoltage.begin());
+
+    for (size_t i = 0; i < capacitors.size(); ++i)
+        dcCapVoltage[i] = capacitors[i].vCapPrev;
+
+    for (size_t i = 0; i < inductors.size(); ++i)
+        dcInductorCurrent[i] = inductors[i].iPrev;
+
+    for (size_t i = 0; i < diodes.size(); ++i)
+        dcDiodeChargeCurrent[i] = diodes[i].chargeCurrentPrevious;
+
+    dcOperatingPointValid = true;
+}
+
+void Circuit::restoreOperatingPointSnapshot() noexcept
+{
+    clearState();
+
+    if (! dcOperatingPointValid)
+        return;
+
+    std::copy(dcNodeVoltage.begin(), dcNodeVoltage.end(), nodeVoltage.begin());
+    std::copy(dcPortVoltage.begin(), dcPortVoltage.end(), portVoltage.begin());
+
+    for (size_t i = 0; i < capacitors.size(); ++i)
+    {
+        capacitors[i].vCapPrev = dcCapVoltage[i];
+        capacitors[i].iPrev = 0.0;
+    }
+
+    for (size_t i = 0; i < inductors.size(); ++i)
+    {
+        inductors[i].vPrev = 0.0;
+        inductors[i].iPrev = dcInductorCurrent[i];
+    }
+
+    for (size_t i = 0; i < diodes.size(); ++i)
+        diodes[i].chargeCurrentPrevious = dcDiodeChargeCurrent[i];
+
+    settleLimiters(dcPortVoltage);
+    invalidatePortLinearisation();
+}
+
 void Circuit::reset()
 {
     clearState();
     solveOperatingPoint();
+}
+
+void Circuit::resetToOperatingPoint() noexcept
+{
+    restoreOperatingPointSnapshot();
 }
 
 //==========================================================================

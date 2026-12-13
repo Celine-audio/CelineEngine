@@ -187,6 +187,9 @@ namespace CircuitComponents
 
         double secondPoleCapacitance() const noexcept
         {
+            if (! hasSecondPole())
+                return 0.0;
+
             return 1.0 / (2.0 * 3.14159265358979323846 * secondPoleResistance * secondPoleFrequency());
         }
 
@@ -305,7 +308,8 @@ namespace CircuitComponents
             if (openLoopGainSupplyExponent == 0.0)
                 return openLoopGain;
 
-            return openLoopGain * std::pow(halfSupply() / 15.0, openLoopGainSupplyExponent);
+            const double half = std::max(halfSupply(), 1.0e-3);
+            return openLoopGain * std::pow(half / 15.0, openLoopGainSupplyExponent);
         }
 
         /** The capacitance that puts the dominant pole where the
