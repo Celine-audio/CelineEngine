@@ -418,8 +418,10 @@ namespace CircuitComponents
             return;
         }
 
-        constexpr double infinity = std::numeric_limits<double>::infinity();
-        double lo = -infinity, hi = infinity;
+        // Unbounded until a residual's sign bounds it. The largest double rather
+        // than infinity, which fast math may assume never occurs.
+        constexpr double unbounded = std::numeric_limits<double>::max();
+        double lo = -unbounded, hi = unbounded;
         double i = guess;
         double f = 0.0, fg = 0.0, fd = 0.0, slope = 1.0;
 
@@ -442,7 +444,7 @@ namespace CircuitComponents
                     return true;
                 }
 
-                if (! std::isfinite(next))
+                if (! Finite::isFinite(next))
                     return false;
 
                 if (next > lo && next < hi)
@@ -451,7 +453,7 @@ namespace CircuitComponents
                 }
                 else
                 {
-                    if (! std::isfinite(lo) || ! std::isfinite(hi))
+                    if (! (lo > -unbounded && hi < unbounded) || ! Finite::isFinite(lo) || ! Finite::isFinite(hi))
                         return false;
 
                     i = 0.5 * (lo + hi);

@@ -13,6 +13,7 @@
 
 #include "Engine.h"
 #include "Profiling.h"
+#include "Components/Finite.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2058,8 +2059,9 @@ float Circuit::process(float vIn)
 
     // Sanitise non-finite input from upstream plugins before it enters the solver:
     // otherwise a single NaN either wipes the DC operating point via clearState()
-    // or silently poisons capacitors in a decoupled input stage.
-    if (! std::isfinite(vIn))
+    // or silently poisons capacitors in a decoupled input stage. Not std::isfinite,
+    // which Release's fast math folds to true: see Components/Finite.h.
+    if (! CircuitComponents::Finite::isFinite(vIn))
         vIn = 0.0f;
 
     // Only on an actual value or topology change. Retrying on a failed
@@ -2143,7 +2145,7 @@ float Circuit::process(float vIn)
 
     // A non-finite sample means the solve came apart; drop the state rather than
     // let a NaN propagate into the host for the rest of the session.
-    if (! std::isfinite(out))
+    if (! CircuitComponents::Finite::isFinite(out))
     {
         clearState();
         return 0.0f;

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <limits>
 
+#include "Finite.h"
+
 //==============================================================================
 /**
     Approximations of the three library functions this engine actually spends
@@ -80,7 +82,7 @@ namespace CircuitComponents
         inline double fastExp(double x) noexcept
         {
             if (! (x <= 709.0))
-                return std::isnan(x) ? x : std::numeric_limits<double>::infinity();
+                return Finite::isNaN(x) ? x : Finite::infinity;
 
             if (x < -708.0)
                 return 0.0;
@@ -122,8 +124,7 @@ namespace CircuitComponents
         inline double fastLog(double x) noexcept
         {
             if (! (x > 0.0))
-                return x == 0.0 ? -std::numeric_limits<double>::infinity()
-                                : std::numeric_limits<double>::quiet_NaN();
+                return x == 0.0 ? -Finite::infinity : Finite::quietNaN;
 
             uint64_t bits;
             std::memcpy(&bits, &x, sizeof(bits));

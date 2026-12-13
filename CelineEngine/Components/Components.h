@@ -37,6 +37,7 @@
                         current per winding
 */
 
+#include "Finite.h"
 #include "Ports.h"
 #include "Types.h"
 #include "Vccs.h"
