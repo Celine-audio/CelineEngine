@@ -201,12 +201,58 @@ Circuit::ComponentId Circuit::addAcVoltageSource(const juce::String& positive,
                                                  double frequency,
                                                  double dcOffset)
 {
-    const auto id = addVoltageSource(positive, negative, dcOffset);
+    // A mains winding starts at its peak: see VoltageSource::startTurn.
+    return addVaryingSource(positive, negative, dcOffset, amplitude, frequency, Waveform::Sine, 0.25);
+}
+
+Circuit::ComponentId Circuit::addLfoSource(const juce::String& positive,
+                                           const juce::String& negative,
+                                           double amplitude,
+                                           double frequency,
+                                           Waveform waveform)
+{
+    return addVaryingSource(positive, negative, 0.0, amplitude, frequency, waveform, 0.0);
+}
+
+Circuit::ComponentId Circuit::addVaryingSource(const juce::String& positive,
+                                               const juce::String& negative,
+                                               double volts,
+                                               double amplitude,
+                                               double frequency,
+                                               Waveform waveform,
+                                               double startTurn)
+{
+    const auto id = addVoltageSource(positive, negative, volts);
     auto& source = voltageSources[static_cast<size_t>(id)];
-    source.acAmplitude = amplitude;
-    source.acFrequency = frequency;
-    source.phase = 0.0;
+    source.amplitude = amplitude;
+    source.frequency = frequency;
+    source.waveform = waveform;
+    source.startTurn = startTurn;
+    source.turn = startTurn;
+    source.turnsPerSample = turnsPerSampleAt(frequency, dt);
     return id;
+}
+
+double Circuit::turnsPerSampleAt(double frequency, double timestep) noexcept
+{
+    // Not finite or not positive: it holds still, at its starting value.
+    const double turns = frequency * timestep;
+
+    if (! CircuitComponents::Finite::isFinite(turns) || ! (turns > 0.0))
+        return 0.0;
+
+    return turns - std::floor(turns);
+}
+
+Circuit::ComponentId Circuit::addCurrentSource(const juce::String& from, const juce::String& to, double amps)
+{
+    CurrentSource source{};
+    source.from = getOrCreateNode(from);
+    source.to = getOrCreateNode(to);
+    source.amps = amps;
+    currentSources.push_back(source);
+    linearDirty = true;
+    return static_cast<ComponentId>(currentSources.size() - 1);
 }
 
 //==========================================================================
@@ -829,6 +875,11 @@ void Circuit::prepare(double sampleRate)
 
     dt = 1.0 / sampleRate;
 
+    // A varying source's step is a fraction of a turn per sample, so it moves
+    // with the rate.
+    for (auto& s : voltageSources)
+        s.turnsPerSample = turnsPerSampleAt(s.frequency, dt);
+
     // A diode's stored charge is integrated over one sample, so its scale moves
     // with the rate -- and oversampling changes the rate.
     for (auto& d : diodes)
@@ -992,7 +1043,7 @@ void Circuit::clearState() noexcept
     for (auto& s : voltageSources)
     {
         s.current = 0.0;
-        s.phase = 0.0;
+        s.turn = s.startTurn;
     }
 
     // Every device memory above has just been moved, so a linearisation cached

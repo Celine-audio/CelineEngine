@@ -329,9 +329,7 @@ void Circuit::rebuildLinearSystem()
 
 double Circuit::sourceVoltage(const VoltageSource& source) const noexcept
 {
-    return source.acAmplitude != 0.0
-             ? source.volts + source.acAmplitude * std::sin(source.phase)
-             : source.volts;
+    return source.voltageAt(source.turn);
 }
 
 void Circuit::buildDcSystem(double sourceScale) noexcept
@@ -360,17 +358,18 @@ void Circuit::buildDcSystem(double sourceScale) noexcept
 
     // Each source's row states V(positive) - V(negative) = volts, ramped by
     // sourceScale so the operating point can bring the supplies up gradually.
-    //
-    // A sinusoidal winding is taken at its peak, not its average: the average is
-    // zero, which would leave the reservoir capacitor flat and open playback
-    // with a tenth of a second of the rail charging. The peak is where it
-    // settles anyway.
+    // A varying source is taken where its wave starts, because that is the
+    // circuit at its first sample: see VoltageSource::startTurn.
     for (size_t s = 0; s < voltageSources.size(); ++s)
     {
         const auto& source = voltageSources[s];
         rhsVector[static_cast<size_t>(numNodeUnknowns) + s] +=
-            (source.volts + source.acAmplitude) * sourceScale;
+            source.voltageAt(source.startTurn) * sourceScale;
     }
+
+    // Current sources ramp with the supplies.
+    for (const auto& source : currentSources)
+        stampCurrentSource(rhsVector, source.to, source.from, source.amps * sourceScale);
 
     // Without this, any node reachable only through capacitors would have an
     // all-zero row.
@@ -742,7 +741,8 @@ void Circuit::buildLinearTerms()
     linearTermCount = (inputIndex >= 0 ? 1 : 0)
                     + static_cast<int>(capacitors.size())
                     + static_cast<int>(inductors.size())
-                    + static_cast<int>(voltageSources.size());
+                    + static_cast<int>(voltageSources.size())
+                    + static_cast<int>(currentSources.size());
 
     linearTermCoefficient.assign(static_cast<size_t>(linearTermCount), 0.0);
     linearTermColumns.assign(static_cast<size_t>(systemSize) * static_cast<size_t>(linearTermCount), 0.0);
@@ -796,6 +796,12 @@ void Circuit::precomputeLinearTermColumns()
         beginColumn()[static_cast<size_t>(numNodeUnknowns) + s] = 1.0;
         finishColumn();
     }
+
+    for (const auto& source : currentSources)
+    {
+        stampCurrentSource(beginColumn(), source.to, source.from, 1.0);
+        finishColumn();
+    }
 }
 
 void Circuit::buildLinearCoefficients(double vIn) noexcept
@@ -816,6 +822,9 @@ void Circuit::buildLinearCoefficients(double vIn) noexcept
 
     for (const auto& source : voltageSources)
         *coefficient++ = sourceVoltage(source);
+
+    for (const auto& source : currentSources)
+        *coefficient++ = source.amps;
 }
 
 void Circuit::solveLinearTerms(double* CELINE_RESTRICT out) noexcept
@@ -1991,19 +2000,21 @@ void Circuit::buildRightHandSide(double vIn) noexcept
 
     for (const auto& l : inductors)
         stampCurrentSource(rhsVector, l.a, l.b, -(l.iPrev + l.conductance * l.vPrev));
+
+    for (const auto& source : currentSources)
+        stampCurrentSource(rhsVector, source.to, source.from, source.amps);
 }
 
 void Circuit::advanceSources() noexcept
 {
+    // A step is under a whole turn, so one subtraction wraps it exactly. A plain
+    // supply's step is zero and leaves it where it is.
     for (auto& source : voltageSources)
     {
-        if (source.acFrequency > 0.0)
-        {
-            source.phase += 2.0 * juce::MathConstants<double>::pi * source.acFrequency * dt;
+        source.turn += source.turnsPerSample;
 
-            if (source.phase > 2.0 * juce::MathConstants<double>::pi)
-                source.phase -= 2.0 * juce::MathConstants<double>::pi;
-        }
+        if (source.turn >= 1.0)
+            source.turn -= 1.0;
     }
 }
 

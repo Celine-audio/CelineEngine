@@ -16,6 +16,10 @@
         components in their own right: Potentiometer (a knob) and Switch (a
         toggle)
 
+    Sources of current -- a constant term on the right-hand side, no
+    conductance and no row:
+        CurrentSource
+
     Nonlinear -- re-linearised on every Newton iteration, each described purely
     by its ports (see Ports.h):
         Diode, Bjt, Jfet,       semiconductors (Junction.h); a Diode with a
@@ -43,6 +47,7 @@
 #include "Vccs.h"
 
 #include "Capacitor.h"
+#include "CurrentSource.h"
 #include "Diode.h"
 #include "DifferentialPair.h"
 #include "IdealOpAmp.h"

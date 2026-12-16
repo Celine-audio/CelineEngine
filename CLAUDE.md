@@ -39,7 +39,8 @@ The sources are all in `CelineEngine/`; `LIMITATIONS.md` is at the root.
   - `Junction.h` - p-n junction maths shared by every semiconductor (gmin, exponential I-V, SPICE voltage limiting)
   - `SpaceCharge.h` - the valve equivalent: 3/2-power Child-Langmuir flow, stable softplus, step limiting
   - `Resistor.h`, `Capacitor.h`, `Inductor.h`, `Potentiometer.h/.cpp` - linear parts
-  - `VoltageSource.h` - DC supplies and AC windings (needs an MNA branch row, not a conductance)
+  - `VoltageSource.h` - DC supplies, AC windings and LFOs (needs an MNA branch row, not a conductance). The varying part is a sine, triangle or square (`Waveform`) counted in **turns**, not radians: `turnsPerSample` is worked out from the frequency when the rate or the source is set (less whole turns, since a sampled wave above the rate is its alias), so a sample is one add and one compare-and-subtract, and `voltageAt()` is the only place a shape is written. **The bias point is solved where the wave starts** (`startTurn`), which `clearState()` puts it back to, so the first sample follows on from the operating point: a mains winding (`addAcVoltageSource`) starts at its peak, so its reservoir capacitor starts charged; an LFO (`addLfoSource`) at 0. A mains winding used to be solved at its peak and then start at zero, a step of its whole amplitude on the first sample.
+  - `CurrentSource.h` - an ideal current source, `amps` through it from `from` to `to` (SPICE's `I from to`). No row and no conductance: a constant term on the right-hand side, ramped with the supplies in the bias solve.
   - `Diode.h`, `Transistor.h`, `Jfet.h`, `Mosfet.h` - semiconductors and their models. A `Diode` with `breakdownVoltage` set is a Zener; one with `transitTime` stores charge (integrated backward-Euler inside the device, zeroed for the bias solve); `seriesResistance` and a guard ring are wired by `addDiode()` on an internal node, as a BJT model flagged `darlington` is wired by `addTransistor()` as two devices. Every model added from the MOSFET on is fitted to a datasheet or taken from the vendor's card, and its header comment and `tests/ComponentModels.cpp` say which, and how close it lands. **The device equations are SPICE's**, checked in ngspice with identical parameters to 0.05 mV: the BJT's Early effect is Gummel-Poon's q1 = 1/(1 − Vbc/VAF), not the level-1 (1 + Vce/VAF) it once was (that read every vendor's VAF ~1% wrong), and the JFET has both gate junctions plus CGS/CGD. A vendor card is not automatically right — Fairchild's 2N3904 card gives 0.6× its own sheet's gain, onsemi's J201 card has a −3.95 V pinch-off — so models are fitted to the maker's *measured* curves (digitised from the PDF's vector paths) and the cards are what they are checked against. Every source used lives under Céline's `docs/specs/<kind>/` with a README saying what each file is for.
   - `Vccs.h` - voltage-controlled current source (linear); the primitive that makes amplifiers expressible
   - `IdealOpAmp.h` - a nullor: one constraint row, no ports, no saturation. Cheaper and exact where the op-amp's limits don't matter
@@ -58,14 +59,14 @@ The sources are all in `CelineEngine/`; `LIMITATIONS.md` is at the root.
   **The per-sample right-hand side is solved as a sum of precomputed columns.**
   `b` is `vIn` times the input coupling, plus each capacitor's and inductor's
   companion current times its ±1 stamp, plus each supply's voltage on its branch
-  row, so `A⁻¹b` is the same weighted sum of `A⁻¹e_k`. Each `A⁻¹e_k` is computed
+  row and each current source's current on its two nodes, so `A⁻¹b` is the same weighted sum of `A⁻¹e_k`. Each `A⁻¹e_k` is computed
   at the `rebuildLinearSystem()` that factorises the matrix
   (`precomputeLinearTermColumns()`), and a sample is one dense product,
   `solveLinearTerms()`, instead of building `b` and two triangular substitutions.
   Only the linear and DK paths take it (`usesLinearTerms()`); full Newton, the
   operating point and the DC system build `b` with `buildRightHandSide()`. The
   terms are laid out in `buildRightHandSide()`'s order (input, capacitors,
-  inductors, sources) and stamped with the same `stampCurrentSource()`, and **the
+  inductors, voltage sources, current sources) and stamped with the same `stampCurrentSource()`, and **the
   two must stay in step**: a new kind of right-hand-side term goes into
   `buildRightHandSide()`, `buildLinearTerms()`, `precomputeLinearTermColumns()`
   and `buildLinearCoefficients()` together. "The precomputed right-hand side

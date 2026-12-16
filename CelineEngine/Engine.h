@@ -96,6 +96,7 @@ class Circuit
     using PowerAmp = CircuitComponents::PowerAmp;
     using OpAmp = CircuitComponents::OpAmp;
     using Winding = CircuitComponents::Winding;
+    using Waveform = CircuitComponents::Waveform;
 
     Circuit();
 
@@ -180,16 +181,37 @@ class Circuit
         rectifier turns into a supply. `amplitude` is peak volts, not RMS, so a
         325 V peak winding is a 230 V RMS one.
 
-        The DC operating point is solved with the sinusoid at its peak rather
-        than at zero. That isn't the true DC state, but it puts the reservoir
-        capacitor straight onto roughly the voltage it charges to, so playback
-        starts with the rail up instead of spending the first tenth of a second
-        getting there. */
+        It starts at its peak, and the DC operating point is solved there. That
+        isn't the true DC state, but it puts the reservoir capacitor straight
+        onto roughly the voltage it charges to, so playback starts with the rail
+        up instead of spending the first tenth of a second getting there -- and
+        since the wave starts where it was solved, the first sample follows on
+        from the bias point without a step. */
     ComponentId addAcVoltageSource(const juce::String& positive,
                                    const juce::String& negative,
                                    double amplitude,
                                    double frequency,
                                    double dcOffset = 0.0);
+
+    /** Adds a low-frequency oscillator: V(positive) - V(negative) swings
+        `amplitude` peak volts either side of zero at `frequency` hz, as a sine,
+        a triangle or a square (see Waveform for how the shapes line up).
+
+        Unlike addAcVoltageSource(), the bias point is solved at the value the
+        oscillator starts from -- 0 V for the sine and triangle, the high side
+        for the square -- so the first sample follows on from the operating
+        point instead of stepping away from it. */
+    ComponentId addLfoSource(const juce::String& positive,
+                             const juce::String& negative,
+                             double amplitude,
+                             double frequency,
+                             Waveform waveform);
+
+    /** Adds an ideal current source driving `amps` through itself from `from`
+        to `to`, so out of `to` into the circuit -- SPICE's `I from to amps`.
+        It adds no row to the system: a constant current is the right-hand side
+        of a node equation already. See CurrentSource.h. */
+    ComponentId addCurrentSource(const juce::String& from, const juce::String& to, double amps);
 
     //==========================================================================
     // Netlist construction -- semiconductors
@@ -622,6 +644,7 @@ class Circuit
     using IdealOpAmp = CircuitComponents::IdealOpAmp;
     using Transformer = CircuitComponents::Transformer;
     using VoltageSource = CircuitComponents::VoltageSource;
+    using CurrentSource = CircuitComponents::CurrentSource;
 
     //==========================================================================
     // Newton-Raphson tuning
@@ -743,8 +766,19 @@ class Circuit
         sources. */
     void buildRightHandSide(double vIn) noexcept;
 
-    /** A source's voltage right now, DC plus whatever its sinusoid is doing. */
+    /** A source's voltage right now, DC plus whatever its waveform is doing. */
     double sourceVoltage(const VoltageSource& source) const noexcept;
+
+    /** A varying source's step, in turns a sample: see VoltageSource::turnsPerSample. */
+    static double turnsPerSampleAt(double frequency, double timestep) noexcept;
+
+    ComponentId addVaryingSource(const juce::String& positive,
+                                 const juce::String& negative,
+                                 double volts,
+                                 double amplitude,
+                                 double frequency,
+                                 Waveform waveform,
+                                 double startTurn);
 
     /** Copies a solved vector back into nodeVoltage and the source currents.
         With `checkConvergence` it also returns whether every node stayed inside
@@ -921,6 +955,7 @@ class Circuit
     std::vector<IdealOpAmp> idealOpAmps;
     std::vector<Transformer> transformers;
     std::vector<VoltageSource> voltageSources;
+    std::vector<CurrentSource> currentSources;
 
     NodeIndex inputIndex = -1;
     NodeIndex outputIndex = -1;
