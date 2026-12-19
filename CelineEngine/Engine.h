@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Components/Components.h"
 #include "Solver.h"
+#include <array>
 #include <unordered_map>
 #include <vector>
 
@@ -624,6 +625,36 @@ class Circuit
     /** The solved current through one winding of a transformer, amps, flowing
         into that winding's first terminal. */
     double getWindingCurrent(ComponentId transformer, int winding) const;
+
+    /** The current into each terminal of a nonlinear device, amps, at the node
+        voltages the circuit holds now: after reset(), the bias point.
+
+        Read off the device itself, its model evaluated at those voltages through
+        the same linearise() the solver calls, so it is exact whatever the
+        terminal is wired to -- where Kirchhoff's law at a node knows a current
+        only when it knows every other one there. In the order the add function
+        takes the terminals (`count` of them), positive flowing in: an NPN in its
+        active region reads its base and collector positive and its emitter
+        negative, and the terminals sum to zero.
+
+        The whole part, however it was built: a Darlington's two halves, a
+        diode's guard ring, a diode's stored charge left out (none flows at DC).
+        Off the audio path -- it evaluates the model, and is for metering a
+        solved circuit, not for per-sample use. Op-amps and the power amp are
+        assembled from parts rather than devices, and have no such reading. */
+    struct TerminalCurrents
+    {
+        std::array<double, CircuitComponents::maxPortsPerDevice> into {};
+        int count = 0;
+    };
+
+    TerminalCurrents getDiodeCurrents(ComponentId) const;       // anode, cathode
+    TerminalCurrents getTransistorCurrents(ComponentId) const;  // base, collector, emitter
+    TerminalCurrents getJfetCurrents(ComponentId) const;        // drain, gate, source
+    TerminalCurrents getMosfetCurrents(ComponentId) const;      // drain, gate, source
+    TerminalCurrents getVacuumDiodeCurrents(ComponentId) const; // plate, cathode
+    TerminalCurrents getTriodeCurrents(ComponentId) const;      // plate, grid, cathode
+    TerminalCurrents getPentodeCurrents(ComponentId) const;     // plate, screen, grid, cathode
 
    private:
     //==========================================================================

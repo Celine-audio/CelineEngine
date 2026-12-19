@@ -1170,6 +1170,151 @@ double Circuit::getWindingCurrent(ComponentId transformer, int winding) const
     return t.windings[winding].current;
 }
 
+namespace
+{
+    /** The current through each of a device's ports at the node voltages `voltageAt`
+        gives, from its own linearise(). A copy is evaluated, so nothing the solver
+        keeps -- limiter memory, a warm start -- is touched. Port p's current flows
+        in at its first node and out at its second. */
+    template <typename Device, typename VoltageAt>
+    std::array<double, CircuitComponents::maxPortsPerDevice> portCurrents(const Device& device, VoltageAt voltageAt)
+    {
+        CircuitComponents::Port ports[CircuitComponents::maxPortsPerDevice];
+        double v[CircuitComponents::maxPortsPerDevice] {};
+        const int n = CircuitComponents::portCount(device);
+        CircuitComponents::fillPorts(device, ports);
+
+        for (int p = 0; p < n; ++p)
+            v[p] = voltageAt(ports[p].a) - voltageAt(ports[p].b);
+
+        CircuitComponents::DeviceLinearisation lin {};
+        auto copy = device;
+        CircuitComponents::linearise(copy, v, lin);
+
+        std::array<double, CircuitComponents::maxPortsPerDevice> out {};
+        for (int p = 0; p < n; ++p)
+            out[static_cast<size_t>(p)] = lin.current[p];
+        return out;
+    }
+} // namespace
+
+Circuit::TerminalCurrents Circuit::getDiodeCurrents(ComponentId id) const
+{
+    TerminalCurrents out;
+    if (id < 0 || static_cast<size_t>(id) >= diodes.size())
+        return out;
+
+    const auto voltageAt = [this](NodeIndex n) { return getNodeVoltage(n); };
+
+    // At DC no charge moves: the stored-charge term reads the change since the
+    // last sample, which the bias point has none of.
+    auto junction = diodes[static_cast<size_t>(id)];
+    junction.transitScale = 0.0;
+    double i = portCurrents(junction, voltageAt)[0];
+
+    // The guard ring is the next diode, straight across the same terminals.
+    if (junction.model.guardRingSaturationCurrent > 0.0 && static_cast<size_t>(id) + 1 < diodes.size())
+        i += portCurrents(diodes[static_cast<size_t>(id) + 1], voltageAt)[0];
+
+    out.into = {i, -i};
+    out.count = 2;
+    return out;
+}
+
+Circuit::TerminalCurrents Circuit::getTransistorCurrents(ComponentId id) const
+{
+    TerminalCurrents out;
+    if (id < 0 || static_cast<size_t>(id) >= transistors.size())
+        return out;
+
+    const auto voltageAt = [this](NodeIndex n) { return getNodeVoltage(n); };
+
+    // Ports (base, emitter) and (base, collector).
+    const auto& first = transistors[static_cast<size_t>(id)];
+    const auto a = portCurrents(first, voltageAt);
+    double base = a[0] + a[1], collector = -a[1], emitter = -a[0];
+
+    // A Darlington's second half takes the first one's emitter as its base and
+    // shares its collector; its emitter is the part's.
+    if (first.model.darlington && static_cast<size_t>(id) + 1 < transistors.size())
+    {
+        const auto b = portCurrents(transistors[static_cast<size_t>(id) + 1], voltageAt);
+        collector += -b[1];
+        emitter = -b[0];
+    }
+
+    out.into = {base, collector, emitter};
+    out.count = 3;
+    return out;
+}
+
+namespace
+{
+    /** A three-terminal FET's ports are (gate, source) and (drain, source): drain,
+        gate, source in. */
+    template <typename Fet, typename VoltageAt>
+    Circuit::TerminalCurrents fetCurrents(const Fet& fet, VoltageAt voltageAt)
+    {
+        const auto i = portCurrents(fet, voltageAt);
+        Circuit::TerminalCurrents out;
+        out.into = {i[1], i[0], -(i[0] + i[1])};
+        out.count = 3;
+        return out;
+    }
+} // namespace
+
+Circuit::TerminalCurrents Circuit::getJfetCurrents(ComponentId id) const
+{
+    if (id < 0 || static_cast<size_t>(id) >= jfets.size())
+        return {};
+    return fetCurrents(jfets[static_cast<size_t>(id)], [this](NodeIndex n) { return getNodeVoltage(n); });
+}
+
+Circuit::TerminalCurrents Circuit::getMosfetCurrents(ComponentId id) const
+{
+    if (id < 0 || static_cast<size_t>(id) >= mosfets.size())
+        return {};
+    return fetCurrents(mosfets[static_cast<size_t>(id)], [this](NodeIndex n) { return getNodeVoltage(n); });
+}
+
+Circuit::TerminalCurrents Circuit::getVacuumDiodeCurrents(ComponentId id) const
+{
+    TerminalCurrents out;
+    if (id < 0 || static_cast<size_t>(id) >= vacuumDiodes.size())
+        return out;
+
+    const double i = portCurrents(vacuumDiodes[static_cast<size_t>(id)], [this](NodeIndex n) { return getNodeVoltage(n); })[0];
+    out.into = {i, -i};
+    out.count = 2;
+    return out;
+}
+
+Circuit::TerminalCurrents Circuit::getTriodeCurrents(ComponentId id) const
+{
+    TerminalCurrents out;
+    if (id < 0 || static_cast<size_t>(id) >= triodes.size())
+        return out;
+
+    // Ports (grid, cathode) and (plate, cathode).
+    const auto i = portCurrents(triodes[static_cast<size_t>(id)], [this](NodeIndex n) { return getNodeVoltage(n); });
+    out.into = {i[1], i[0], -(i[0] + i[1])};
+    out.count = 3;
+    return out;
+}
+
+Circuit::TerminalCurrents Circuit::getPentodeCurrents(ComponentId id) const
+{
+    TerminalCurrents out;
+    if (id < 0 || static_cast<size_t>(id) >= pentodes.size())
+        return out;
+
+    // Ports (grid, cathode), (screen, cathode) and (plate, cathode).
+    const auto i = portCurrents(pentodes[static_cast<size_t>(id)], [this](NodeIndex n) { return getNodeVoltage(n); });
+    out.into = {i[2], i[1], i[0], -(i[0] + i[1] + i[2])};
+    out.count = 4;
+    return out;
+}
+
 double Circuit::getSourceCurrent(ComponentId id) const
 {
     if (id < 0 || static_cast<size_t>(id) >= voltageSources.size())
