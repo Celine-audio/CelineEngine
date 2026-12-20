@@ -283,6 +283,7 @@ Circuit::ComponentId Circuit::addDiode(const juce::String& anode,
     d.anode = getOrCreateNode(junctionAnode);
     d.cathode = getOrCreateNode(cathode);
     d.model = model; // what was wired, for setDiodeModel() to check against
+    d.seriesCount = std::max(1, stack);
     diodes.push_back(d);
 
     const auto id = static_cast<ComponentId>(diodes.size() - 1);
