@@ -199,8 +199,8 @@ modelled, and it sits exactly where a power stage goes when clipping hard.
 **The plate-slope term fixed Koren's knee, not everything about the plate
 curves.** Koren's single arctangent sets both the knee and the plate resistance,
 so fitting Ri pinned KVB near 50 V on every pentode and left the knee far too
-soft. Every pentode with a pentode plate family on its sheet now carries a
-factor (1 + Ua/VA) that takes the slope and frees KVB for the knee, refitted with
+soft. Every pentode with a pentode plate family on its sheet, but the EF806S,
+whose knee Koren's form already meets, now carries a factor (1 + Ua/VA) that takes the slope and frees KVB for the knee, refitted with
 the operating point held exactly. Against the families digitised from
 `docs/specs/tubes` (rms, every 10 V from Ua 30 V):
 
@@ -211,6 +211,8 @@ the operating point held exactly. Against the families digitised from
     6L6GC      400 V        14.0         9.2      23 V   (MU, EX refitted too)
     KT77       250 V         8.9         8.2      34 V
     KT66       400 V        27.3        23.5      10 V
+    EF86       140 V         0.19        0.14      3 V   (MU, EX fitted too; EX 1.35 in Koren's)
+    EF806S     140 V         0.11        0.07     13 V   (Koren's form; MU, EX fitted)
 
 What is left, valve by valve:
 
@@ -226,6 +228,8 @@ What is left, valve by valve:
   the sheet; 64 and 69 here).
 - **EL34** — the knee is now right on the upper curves and overshoots on the
   lower ones: 54 mA at Ua 50 on Ug1 −15 V against the sheet's 40.
+- **EF86** — the knee is right on the lower curves and too sharp on the top one:
+  6.9 mA at Ua 30 on Ug1 0 V against the sheet's 6.5.
 - **6V6S** — still in Koren's form, because its sheet has no pentode plate
   family; its triode-connected curves cannot separate knee from slope. Held
   out, they land within 4.1 mA rms of the model.

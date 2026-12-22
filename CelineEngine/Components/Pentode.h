@@ -83,16 +83,17 @@ namespace CircuitComponents
         double capPlateCathode = 10.0e-12; // Ca
 
         //======================================================================
-        // Models, all fitted here to the JJ datasheets. Method and the reason
-        // EX is held at 1.35 are in the note further down; the KT88, at the
-        // end, is the one whose sheet says enough to fit EX as well.
+        // Models, all fitted here to their makers' datasheets: JJ's, but for the
+        // G.E.C. EF86 at the end. Method and the reason EX is held at 1.35 are
+        // in the note further down; the KT88 and the two EF86s, at the end, are
+        // the ones whose sheets say enough to fit EX as well.
         //
         // Koren's published sets were badly out on plate resistance -- they gave
         // 40k, 98k and 237k where the datasheets say 15k, 22.5k and 40k, so the
         // plate curves were two to six times too flat and the power stage far
         // stiffer than the real valve.
         //
-        // All but the 6V6S now carry the plate-slope term, refitted with the
+        // All but the 6V6S and the EF806S carry the plate-slope term, fitted with the
         // operating point held exactly and the knee and slope fitted to the
         // sheet's plate family -- digitised from the vector paths in
         // docs/specs/tubes, every curve sampled at 5 V steps down to 10 V
@@ -329,6 +330,77 @@ namespace CircuitComponents
             PentodeModel m{10.2299523, 1.16445896, 405.44122, 4742.07606, 34.6757806, 13.5741785, 1.0e-3};
             m.plateSlopeVoltage = 1960.19476;
             m.capGridCathode = 16.5e-12; m.capGridPlate = 2.3e-12; m.capPlateCathode = 10.0e-12;
+            return m;
+        }
+
+        //======================================================================
+        // The EF86, twice: the small-signal pentode, a preamp valve rather than
+        // an output one -- the Vox AC15's first stage. A few milliamps where the
+        // valves above draw a hundred, and a plate resistance in megohms.
+        //
+        // Both sheets give their operating point and their plate family at the
+        // same Ug2, 140 V, and both print the control-grid-to-screen mu as 38.
+        // With Ia, Ig2, S and Ri held, that mu is set by EX almost alone (33 to
+        // 34 at 1.35), so here EX has something to be fitted to.
+        //
+        // The grid conducts from 0 V, as on every valve here. A real EF86's
+        // starts sooner: G.E.C. asks for 1.7 V of bias to stay clear of it.
+
+        /** EF806S, JJ's EF86.
+
+            Fitted at Ua 250 V, Ug2 140 V, Ug1 -2.2 V, where it reproduces every
+            figure the sheet prints: Ia 3.0 mA, Ig2 0.6 mA, S 2.2 mA/V, Ri 2.5M
+            and mu(g2/g1) 38, the last from EX.
+
+            Against the plate family (Ug2 140 V, Ug1 0 to -4 V): 0.073 mA rms on
+            curves of up to 9 mA, where EX 1.35 and MU 38 managed 0.109.
+
+            In Koren's form: his arctangent, set by this Ri, already has its knee
+            where the sheet does, and freeing it with a plate slope gains nothing
+            (0.074 mA rms, VA 104 kV).
+
+            The sheet's transfer chart, Ia against Ug1 for screens of 60 to
+            200 V, was not used. It reads 12% under the plate characteristics
+            where the two coincide (3.09 mA against 3.50 at Ug2 140 V, Ug1 -2 V).
+            Scaled to them, this model follows it to 0.14 mA rms. */
+        static PentodeModel ef806s() noexcept
+        {
+            PentodeModel m{44.6657884, 1.08842097, 1168.82052, 3844.70021, 179.491089, 12.6996972, 1.0e-3};
+            m.capGridCathode = 3.8e-12; m.capGridPlate = 0.05e-12; m.capPlateCathode = 5.1e-12;
+            return m;
+        }
+
+        /** EF86, as made by G.E.C. of England, who also sold it as the Z729 --
+            the M-O Valve Co.'s sheet of June 1959, not American General
+            Electric's.
+
+            Fitted at Ua 250 V, Ug2 140 V, Ug1 -2 V: Ia 3.0 mA, Ig2 0.55 mA,
+            S 1.85 mA/V and Ri 2M exactly. MU, EX and the knee come from the
+            sheet's two charts together, equally weighted: the plate family (Ug2
+            140 V, Ug1 0 to -4.5 V), 0.138 mA rms, against 0.188 in Koren's form
+            at EX 1.35 and MU 38; and the triode-connected one (Ug1 0 to -10 V,
+            up to 400 V), 0.25 mA rms. The plate family alone is met more closely
+            (0.08) but at EX 1.79, which misses the triode chart by 1.7. The
+            sheet is a scan, traced on its own graph paper to about 0.01 mA.
+
+            The printed mu of 38 comes out 35.8, and the triode-connected column
+            (Ua 250 V, Ug1 -5 V) reads
+
+                sheet   Ik 4.0 mA    S 2.0 mA/V    Ri 16.5k   mu 33
+                model      3.9         1.9            17.5       33.5
+
+            Held out: the sheet's table of six resistance-coupled stages, from a
+            200, 300 and 400 V supply. Cathode current and gain all land within
+            5% of it -- 185 against 188 for 220k on 300 V.
+
+            The weak spot is the knee of the topmost curve: 6.9 mA at Ua 30 on
+            Ug1 0 V against the sheet's 6.5. One KVB serves the whole family, and
+            the sheet's knee softens as the current rises. */
+        static PentodeModel ef86() noexcept
+        {
+            PentodeModel m{37.4488962, 1.17889787, 2133.18249, 7195.1471, 212.350316, 2.58324627, 1.0e-3};
+            m.plateSlopeVoltage = 6883.55631;
+            m.capGridCathode = 4.0e-12; m.capGridPlate = 0.025e-12; m.capPlateCathode = 5.5e-12;
             return m;
         }
     };
